@@ -275,6 +275,96 @@ int main()
         loaded.getFEN() == beforeInvalid,
         "Invalid FEN should leave the game unchanged");
 
+    // FENs that are well-formed but describe impossible positions must be
+    // rejected up front; previously they parsed and later made move
+    // generation throw.
+    const char *impossible[] = {
+        // En passant square for the wrong side.
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e3 0 1",
+        // En passant square with no pawn that just advanced.
+        "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1",
+        // Pawn on the first rank.
+        "4k3/8/8/8/8/8/8/P3K3 w - - 0 1",
+        // Side not to move is in check (rook on e1 attacks the e8 king).
+        "4k3/8/8/8/8/8/8/K3R3 w - - 0 1",
+        // Castling rights without the rook.
+        "4k3/8/8/8/8/8/8/4K3 w K - 0 1",
+    };
+
+    for (const char *fen : impossible)
+    {
+        bool rejected = false;
+
+        try
+        {
+            Game impossibleGame(fen);
+        }
+        catch (const std::invalid_argument &)
+        {
+            rejected = true;
+        }
+
+        require(rejected, "Impossible position FEN should be rejected");
+    }
+
+    // Saturated move counters must not break move generation.
+    Game bigCounters("4k3/4p3/8/8/8/8/4P3/4K3 b - - 65535 65535");
+    require(!bigCounters.legalMoves().empty(), "Large counters should still allow moves");
+    require(bigCounters.makeMove("e8d8"), "Move with saturated counters failed");
+    require(
+        bigCounters.position().fullmoveNumber() == 65535,
+        "Fullmove number should saturate");
+
+    // Threefold repetition ignores an en passant square when no en passant
+    // capture is possible: the position after 1.e4 e5 counts as the first
+    // occurrence, so the game is drawn after 5...Nb8.
+    Game phantomEnPassant;
+
+    const char *phantomMoves[] = {
+        "e2e4", "e7e5",
+        "g1f3", "b8c6", "f3g1", "c6b8",
+        "g1f3", "b8c6", "f3g1", "c6b8"};
+
+    for (const char *move : phantomMoves)
+    {
+        require(phantomEnPassant.makeMove(move), "Phantom en passant script move failed");
+    }
+
+    require(
+        phantomEnPassant.status() == GameStatus::Draw &&
+            phantomEnPassant.drawReason() == DrawReason::ThreefoldRepetition,
+        "Repetition should ignore an en passant square with no legal capture");
+
+    // A real en passant right does distinguish positions: after 1.a4 Black
+    // can play bxa3, so that position differs from the later ones with the
+    // same placement. Two king shuffles give only two true repetitions.
+    Game realEnPassant("4k3/8/8/8/1p6/8/P7/4K3 w - - 0 1");
+
+    require(realEnPassant.makeMove("a2a4"), "a2-a4 failed");
+
+    const char *shuffle[] = {"e8d8", "e1d1", "d8e8", "d1e1"};
+
+    for (int cycleCount = 0; cycleCount < 2; ++cycleCount)
+    {
+        for (const char *move : shuffle)
+        {
+            require(realEnPassant.makeMove(move), "King shuffle move failed");
+        }
+    }
+
+    require(
+        realEnPassant.status() != GameStatus::Draw,
+        "A position with a legal en passant capture is not a repetition");
+
+    for (const char *move : shuffle)
+    {
+        require(realEnPassant.makeMove(move), "King shuffle move failed");
+    }
+
+    require(
+        realEnPassant.drawReason() == DrawReason::ThreefoldRepetition,
+        "Third true occurrence should be a threefold repetition");
+
     std::cout << "All Game API tests passed.\n";
 
     return 0;

@@ -238,17 +238,6 @@ namespace chess
             throw std::invalid_argument("Unknown move type");
         }
 
-        if (halfmoveClock_ == std::numeric_limits<std::uint16_t>::max())
-        {
-            throw std::overflow_error("Halfmove clock overflow");
-        }
-
-        if (mover == Color::Black &&
-            fullmoveNumber_ == std::numeric_limits<std::uint16_t>::max())
-        {
-            throw std::overflow_error("Fullmove number overflow");
-        }
-
         // Remove castling rights when a king moves.
         if (movingPiece.type == PieceType::King)
         {
@@ -319,18 +308,23 @@ namespace chess
                 (move.from + move.to) / 2);
         }
 
-        // Pawn moves and captures reset the fifty-move counter.
+        // Pawn moves and captures reset the fifty-move counter. Both counters
+        // saturate instead of overflowing; only an extreme FEN can reach the
+        // limit, and throwing here would break move generation.
+        constexpr std::uint16_t counterLimit =
+            std::numeric_limits<std::uint16_t>::max();
+
         if (isPawnMove || isCapture)
         {
             halfmoveClock_ = 0;
         }
-        else
+        else if (halfmoveClock_ < counterLimit)
         {
             ++halfmoveClock_;
         }
 
         // The fullmove number increments after Black's move.
-        if (mover == Color::Black)
+        if (mover == Color::Black && fullmoveNumber_ < counterLimit)
         {
             ++fullmoveNumber_;
         }

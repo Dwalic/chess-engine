@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
 #include <stdexcept>
 
 namespace chess
@@ -13,28 +14,42 @@ namespace chess
     namespace
     {
 
-        // Repetition is judged on the first four FEN fields: piece placement,
-        // side to move, castling rights, and en passant target.
+        // Repetition is judged on piece placement, side to move, castling
+        // rights, and en passant rights (FIDE Article 9.2). The en passant
+        // target only distinguishes positions when an en passant capture is
+        // actually legal; after most two-square pawn moves it is not, and
+        // including it would hide genuine repetitions.
         std::string repetitionKey(const Position &position)
         {
-            const std::string fen = position.toFEN();
+            std::istringstream fields(position.toFEN());
 
-            const std::size_t fullmoveSeparator = fen.find_last_of(' ');
+            std::string board;
+            std::string turn;
+            std::string castling;
+            std::string ep;
 
-            if (fullmoveSeparator == std::string::npos)
+            fields >> board >> turn >> castling >> ep;
+
+            if (position.enPassantSquare() != NoSquare)
             {
-                return fen;
+                const std::vector<Move> moves =
+                    MoveGenerator::generateLegalMoves(position);
+
+                const bool canCapture = std::any_of(
+                    moves.begin(),
+                    moves.end(),
+                    [](const Move &move)
+                    {
+                        return move.type == MoveType::EnPassant;
+                    });
+
+                if (!canCapture)
+                {
+                    ep = "-";
+                }
             }
 
-            const std::size_t halfmoveSeparator =
-                fen.find_last_of(' ', fullmoveSeparator - 1);
-
-            if (halfmoveSeparator == std::string::npos)
-            {
-                return fen;
-            }
-
-            return fen.substr(0, halfmoveSeparator);
+            return board + ' ' + turn + ' ' + castling + ' ' + ep;
         }
 
     } // namespace

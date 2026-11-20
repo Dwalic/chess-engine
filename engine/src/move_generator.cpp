@@ -2,7 +2,7 @@
 
 #include <utility>
 #include <array>
-#include <cstdlib>
+#include <span>
 #include <stdexcept>
 
 namespace chess
@@ -14,6 +14,12 @@ namespace chess
         constexpr std::array<std::pair<int, int>, 8> knightOffsets{{{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}}};
 
         constexpr std::array<std::pair<int, int>, 8> kingOffsets{{{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}}};
+
+        constexpr std::array<std::pair<int, int>, 4> bishopDirections{{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}};
+
+        constexpr std::array<std::pair<int, int>, 4> rookDirections{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+
+        constexpr std::array<std::pair<int, int>, 8> queenDirections{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}}};
 
         bool insideBoard(int file, int rank)
         {
@@ -158,7 +164,7 @@ namespace chess
             const Position &position,
             Square from,
             std::vector<Move> &moves,
-            const std::vector<std::pair<int, int>> &directions)
+            std::span<const std::pair<int, int>> directions)
         {
             const Piece piece = position.pieceAt(from);
 
@@ -462,14 +468,8 @@ namespace chess
 
         const Color side = position.sideToMove();
 
-        const std::vector<std::pair<int, int>> bishopDirections{
-            {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-
-        const std::vector<std::pair<int, int>> rookDirections{
-            {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-
-        const std::vector<std::pair<int, int>> queenDirections{
-            {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        // Typical positions have 30-40 moves; avoid repeated reallocation.
+        moves.reserve(64);
 
         for (Square from = 0; from < 64; ++from)
         {
@@ -521,6 +521,7 @@ namespace chess
         const Position &position)
     {
         std::vector<Move> legalMoves;
+        legalMoves.reserve(64);
 
         const Color mover = position.sideToMove();
         const std::vector<Move> pseudoLegalMoves =

@@ -122,6 +122,23 @@ int main()
     testPerft("Endgame", endgame, 1, 14);
     testPerft("Endgame", endgame, 2, 191);
     testPerft("Endgame", endgame, 3, 2812);
+    testPerft("Endgame", endgame, 4, 43238);
+
+    // Positions 4-6 from the Chess Programming Wiki perft suite: promotions,
+    // castling rights lost by captures, and a busy middlegame.
+    const std::string promotions =
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1";
+    const std::string promotionsMirrored =
+        "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1";
+    const std::string position5 =
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8";
+    const std::string position6 =
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10";
+
+    testPerft("Promotions", promotions, 3, 9467);
+    testPerft("Promotions (mirrored)", promotionsMirrored, 3, 9467);
+    testPerft("Position 5", position5, 3, 62379);
+    testPerft("Position 6", position6, 3, 89890);
 
     return 0;
 }
