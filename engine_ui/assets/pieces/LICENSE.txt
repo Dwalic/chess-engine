@@ -1,0 +1,11 @@
+Chess piece images ("cburnett" set)
+
+Author:  Colin M.L. Burnett (https://commons.wikimedia.org/wiki/User:Cburnett)
+Source:  https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces
+         (files Chess_[pnbrqk][ld]t45.svg, rendered to 500x500 PNG by Wikimedia)
+License: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
+         https://creativecommons.org/licenses/by-sa/3.0/
+
+The images are unmodified renderings of the original SVG files. File names
+were changed to the form <colour><piece>.png, for example wK.png (white king)
+and bN.png (black knight).

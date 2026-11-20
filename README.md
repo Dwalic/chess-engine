@@ -26,21 +26,23 @@ The long-term objective is to extend the engine with game-tree search and a cust
 
 ### Graphical User Interface
 
-A native Windows desktop application implemented using the Win32 API and GDI, without external GUI frameworks.
+A native Windows desktop application implemented using the Win32 API and GDI+, without external GUI frameworks. Everything is custom-drawn in a dark theme with anti-aliased graphics.
 
-- Interactive chessboard.
-- Click-to-move controls.
-- Legal-move indicators.
-- Selected-square highlighting.
-- Last-move highlighting.
-- Check highlighting.
+- Resizable window; the board scales to fit.
+- Drag-and-drop and click-to-move controls.
+- Smooth piece animations for moves, castling, captures, undo, and new games.
+- Legal-move indicators (dots for quiet moves, rings for captures).
+- Selected-square, last-move, and check highlighting.
+- Player bars with captured pieces and material balance.
 - Move history panel.
-- Promotion selection menu.
-- New Game.
-- Undo.
-- Board flipping.
-- Copy FEN.
-- Load FEN.
+- On-board promotion picker.
+- Game-over overlay.
+- New Game, Undo, Flip Board, and board colour themes (Green, Brown, Blue).
+- Copy FEN and Load FEN (press Enter in the FEN box to load).
+
+Keyboard shortcuts: `Ctrl+Z` undo, `Ctrl+N` new game, `F` flip board, `Esc` cancel selection.
+
+Piece images are the "cburnett" set by Colin M.L. Burnett (CC BY-SA 3.0), embedded into the executable as resources. See `engine_ui/assets/pieces/LICENSE.txt`.
 
 ### Game Management
 
@@ -69,7 +71,9 @@ chess-engine/
 ├── engine_ui/
 │   ├── main.cpp
 │   ├── chess_app.hpp
-│   └── chess_app.cpp
+│   ├── chess_app.cpp
+│   ├── resources.rc
+│   └── assets/pieces/
 ├── search/
 │   ├── include/search/
 │   └── src/
@@ -110,7 +114,7 @@ The chess engine core is independent of the GUI, search, and NNUE modules.
 - **CMake 4.5.1**
 - **MinGW-w64**
 - **Win32 API**
-- **GDI**
+- **GDI+**
 - **Python 3.14.7** (planned training pipeline)
 - **PyTorch** (planned neural network training)
 

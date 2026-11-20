@@ -1,0 +1,18 @@
+#include "resource.h"
+
+// Piece set: "cburnett" by Colin M.L. Burnett, CC BY-SA 3.0.
+// See assets/pieces/LICENSE.txt.
+
+IDR_PIECE_WP RCDATA "assets/pieces/wP.png"
+IDR_PIECE_WN RCDATA "assets/pieces/wN.png"
+IDR_PIECE_WB RCDATA "assets/pieces/wB.png"
+IDR_PIECE_WR RCDATA "assets/pieces/wR.png"
+IDR_PIECE_WQ RCDATA "assets/pieces/wQ.png"
+IDR_PIECE_WK RCDATA "assets/pieces/wK.png"
+
+IDR_PIECE_BP RCDATA "assets/pieces/bP.png"
+IDR_PIECE_BN RCDATA "assets/pieces/bN.png"
+IDR_PIECE_BB RCDATA "assets/pieces/bB.png"
+IDR_PIECE_BR RCDATA "assets/pieces/bR.png"
+IDR_PIECE_BQ RCDATA "assets/pieces/bQ.png"
+IDR_PIECE_BK RCDATA "assets/pieces/bK.png"

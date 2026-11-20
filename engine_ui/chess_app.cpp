@@ -1,14 +1,20 @@
 #include "chess_app.hpp"
 
+#include "resource.h"
+
 #include "chess/game.hpp"
 #include "chess/notation.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include <dwmapi.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 namespace chess_ui
@@ -17,63 +23,126 @@ namespace chess_ui
     namespace
     {
 
+        using Gdiplus::Color;
+        using Gdiplus::RectF;
+
         constexpr wchar_t kWindowClass[] = L"ChessEngineWindow";
         constexpr wchar_t kWindowTitle[] = L"Chess Engine";
 
-        constexpr int ID_NEW_GAME = 1001;
-        constexpr int ID_UNDO = 1002;
-        constexpr int ID_FLIP = 1003;
-        constexpr int ID_COPY_FEN = 1004;
-        constexpr int ID_LOAD_FEN = 1005;
-        constexpr int ID_FEN_EDIT = 1006;
+        constexpr UINT_PTR kAnimationTimer = 1;
+        constexpr UINT_PTR kCopiedTimer = 2;
+        constexpr int kFenEditId = 1006;
 
-        constexpr int kBoardX = 28;
-        constexpr int kBoardY = 36;
-        constexpr int kSquareSize = 64;
-        constexpr int kPanelGap = 28;
-        constexpr int kPanelWidth = 360;
-        constexpr int kRightMargin = 24;
-        constexpr int kBottomMargin = 28;
+        constexpr double kMoveDurationMs = 170.0;
+        constexpr double kDropDurationMs = 110.0;
+        constexpr double kSnapBackDurationMs = 150.0;
+        constexpr double kResetDurationMs = 330.0;
 
-        constexpr int kBaseClientWidth =
-            kBoardX + 8 * kSquareSize + kPanelGap + kPanelWidth + kRightMargin;
+        // Layout metrics at 96 DPI.
+        constexpr float kMargin = 20.0f;
+        constexpr float kBarHeight = 40.0f;
+        constexpr float kBarGap = 8.0f;
+        constexpr float kPanelGap = 24.0f;
+        constexpr float kPanelWidth = 340.0f;
+        constexpr float kCardGap = 12.0f;
+        constexpr float kStatusHeight = 76.0f;
+        constexpr float kButtonHeight = 40.0f;
+        constexpr float kFenCardHeight = 132.0f;
+        constexpr float kMovesHeaderHeight = 44.0f;
+        constexpr float kMoveRowHeight = 30.0f;
+        constexpr float kMinSquare = 40.0f;
+        constexpr float kMinPanelHeight = 560.0f;
 
-        constexpr int kBaseClientHeight =
-            kBoardY + 8 * kSquareSize + kBottomMargin;
+        // Dark interface palette.
+        const Color kBackground(255, 48, 46, 43);
+        const Color kCard(255, 38, 37, 34);
+        const Color kCardAlt(255, 44, 43, 40);
+        const Color kDivider(255, 60, 58, 55);
+        const Color kTextPrimary(255, 255, 255, 255);
+        const Color kTextSecondary(255, 170, 169, 165);
+        const Color kTextMuted(255, 120, 118, 114);
+        const Color kButton(255, 64, 62, 59);
+        const Color kButtonHover(255, 80, 78, 75);
+        const Color kButtonShadow(255, 33, 32, 30);
+        const Color kPrimary(255, 129, 182, 76);
+        const Color kPrimaryHover(255, 150, 200, 96);
+        const Color kPrimaryShadow(255, 69, 117, 60);
+        const Color kDanger(255, 236, 104, 98);
+        const Color kInput(255, 30, 29, 27);
+        const Color kInputBorder(255, 70, 68, 65);
+        const Color kAvatar(255, 70, 68, 65);
+        const Color kSelectionPill(255, 78, 76, 72);
 
-        constexpr COLORREF kBackgroundColour = RGB(244, 244, 244);
-        constexpr COLORREF kLightSquareColour = RGB(240, 217, 181);
-        constexpr COLORREF kDarkSquareColour = RGB(181, 136, 99);
-        constexpr COLORREF kSelectedSquareColour = RGB(246, 246, 105);
-        constexpr COLORREF kLastMoveColour = RGB(205, 210, 106);
-        constexpr COLORREF kCheckSquareColour = RGB(231, 100, 100);
-        constexpr COLORREF kLegalMoveColour = RGB(50, 130, 70);
-        constexpr COLORREF kBorderColour = RGB(70, 70, 70);
-        constexpr COLORREF kOutlineColour = RGB(35, 35, 35);
-        constexpr COLORREF kWhitePieceColour = RGB(250, 250, 250);
-        constexpr COLORREF kBlackPieceColour = RGB(25, 25, 25);
-        constexpr COLORREF kBlackPieceOutline = RGB(235, 235, 235);
+        // Board overlays.
+        const Color kHighlight(128, 255, 255, 51);
+        const Color kMoveHint(38, 0, 0, 0);
+        const Color kHoverOutline(175, 255, 255, 255);
 
-        wchar_t pieceGlyph(chess::PieceType type)
+        constexpr COLORREF kInputColourRef = RGB(30, 29, 27);
+        constexpr COLORREF kInputTextRef = RGB(228, 228, 228);
+        constexpr COLORREF kCaptionRef = RGB(48, 46, 43);
+        constexpr COLORREF kCaptionTextRef = RGB(230, 230, 230);
+
+        struct ThemeDef
         {
-            // The filled (black) chess glyphs are used for both colours. White
-            // pieces are drawn with a dark outline and a white fill.
+            const wchar_t *name;
+            Color light;
+            Color dark;
+        };
+
+        const ThemeDef kThemes[] = {
+            {L"Green", Color(255, 235, 236, 208), Color(255, 115, 149, 82)},
+            {L"Brown", Color(255, 240, 217, 181), Color(255, 181, 136, 99)},
+            {L"Blue", Color(255, 222, 227, 230), Color(255, 140, 162, 173)},
+        };
+
+        constexpr std::size_t kThemeCount = sizeof(kThemes) / sizeof(kThemes[0]);
+
+        constexpr chess::PieceType kPromotionChoices[] = {
+            chess::PieceType::Queen,
+            chess::PieceType::Knight,
+            chess::PieceType::Rook,
+            chess::PieceType::Bishop,
+        };
+
+        int pieceIndex(chess::Piece piece)
+        {
+            return (piece.color == chess::Color::Black ? 6 : 0) +
+                   (static_cast<int>(piece.type) - 1);
+        }
+
+        int pieceValue(chess::PieceType type)
+        {
             switch (type)
             {
-            case chess::PieceType::King:
-                return 0x265A;
-            case chess::PieceType::Queen:
-                return 0x265B;
-            case chess::PieceType::Rook:
-                return 0x265C;
-            case chess::PieceType::Bishop:
-                return 0x265D;
-            case chess::PieceType::Knight:
-                return 0x265E;
             case chess::PieceType::Pawn:
-                return 0x265F;
+                return 1;
+            case chess::PieceType::Knight:
+            case chess::PieceType::Bishop:
+                return 3;
+            case chess::PieceType::Rook:
+                return 5;
+            case chess::PieceType::Queen:
+                return 9;
             default:
-                return L'\0';
+                return 0;
+            }
+        }
+
+        int startingCount(chess::PieceType type)
+        {
+            switch (type)
+            {
+            case chess::PieceType::Pawn:
+                return 8;
+            case chess::PieceType::Knight:
+            case chess::PieceType::Bishop:
+            case chess::PieceType::Rook:
+                return 2;
+            case chess::PieceType::Queen:
+                return 1;
+            default:
+                return 0;
             }
         }
 
@@ -89,7 +158,206 @@ namespace chess_ui
                    status == chess::GameStatus::Draw;
         }
 
+        double easeOutCubic(double t)
+        {
+            const double inverse = 1.0 - t;
+            return 1.0 - inverse * inverse * inverse;
+        }
+
+        RectF inflated(const RectF &rect, float amount)
+        {
+            return RectF(
+                rect.X - amount,
+                rect.Y - amount,
+                rect.Width + 2.0f * amount,
+                rect.Height + 2.0f * amount);
+        }
+
+        bool contains(const RectF &rect, int x, int y)
+        {
+            return rect.Contains(
+                static_cast<Gdiplus::REAL>(x),
+                static_cast<Gdiplus::REAL>(y));
+        }
+
+        RECT toRect(const RectF &rect)
+        {
+            RECT result{
+                static_cast<LONG>(std::floor(rect.X)),
+                static_cast<LONG>(std::floor(rect.Y)),
+                static_cast<LONG>(std::ceil(rect.X + rect.Width)),
+                static_cast<LONG>(std::ceil(rect.Y + rect.Height))};
+            return result;
+        }
+
+        void addRoundedRect(
+            Gdiplus::GraphicsPath &path,
+            const RectF &rect,
+            float radius)
+        {
+            const float diameter = std::min(
+                radius * 2.0f,
+                std::min(rect.Width, rect.Height));
+
+            if (diameter <= 0.5f)
+            {
+                path.AddRectangle(rect);
+                return;
+            }
+
+            const float right = rect.X + rect.Width - diameter;
+            const float bottom = rect.Y + rect.Height - diameter;
+
+            path.AddArc(rect.X, rect.Y, diameter, diameter, 180.0f, 90.0f);
+            path.AddArc(right, rect.Y, diameter, diameter, 270.0f, 90.0f);
+            path.AddArc(right, bottom, diameter, diameter, 0.0f, 90.0f);
+            path.AddArc(rect.X, bottom, diameter, diameter, 90.0f, 90.0f);
+            path.CloseFigure();
+        }
+
+        void fillRoundedRect(
+            Gdiplus::Graphics &g,
+            const RectF &rect,
+            float radius,
+            const Color &color)
+        {
+            Gdiplus::GraphicsPath path;
+            addRoundedRect(path, rect, radius);
+            Gdiplus::SolidBrush brush(color);
+            g.FillPath(&brush, &path);
+        }
+
+        void strokeRoundedRect(
+            Gdiplus::Graphics &g,
+            const RectF &rect,
+            float radius,
+            const Color &color,
+            float width)
+        {
+            Gdiplus::GraphicsPath path;
+            addRoundedRect(path, rect, radius);
+            Gdiplus::Pen pen(color, width);
+            g.DrawPath(&pen, &path);
+        }
+
+        // Soft drop shadow made of a few expanding translucent rounded rects.
+        void drawShadow(
+            Gdiplus::Graphics &g,
+            const RectF &rect,
+            float radius,
+            float spread,
+            float offsetY)
+        {
+            const int steps = 6;
+
+            for (int i = steps; i >= 1; --i)
+            {
+                const float grow = spread * static_cast<float>(i) / steps;
+                RectF layer = inflated(rect, grow);
+                layer.Y += offsetY;
+
+                fillRoundedRect(
+                    g,
+                    layer,
+                    radius + grow,
+                    Color(static_cast<BYTE>(10 + (steps - i) * 3), 0, 0, 0));
+            }
+        }
+
+        std::unique_ptr<Gdiplus::Bitmap> scaleImage(
+            Gdiplus::Bitmap *source,
+            int size)
+        {
+            if (source == nullptr || size <= 0)
+            {
+                return nullptr;
+            }
+
+            auto bitmap = std::make_unique<Gdiplus::Bitmap>(
+                size,
+                size,
+                PixelFormat32bppPARGB);
+
+            Gdiplus::Graphics g(bitmap.get());
+            g.Clear(Color(0, 0, 0, 0));
+            g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            Gdiplus::ImageAttributes attributes;
+            attributes.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+
+            g.DrawImage(
+                source,
+                Gdiplus::Rect(0, 0, size, size),
+                0,
+                0,
+                static_cast<INT>(source->GetWidth()),
+                static_cast<INT>(source->GetHeight()),
+                Gdiplus::UnitPixel,
+                &attributes);
+
+            return bitmap;
+        }
+
+        std::unique_ptr<Gdiplus::Font> makeFont(
+            const wchar_t *family,
+            float pixels,
+            INT style)
+        {
+            Gdiplus::FontFamily preferred(family);
+
+            if (preferred.GetLastStatus() == Gdiplus::Ok &&
+                preferred.IsStyleAvailable(style))
+            {
+                return std::make_unique<Gdiplus::Font>(
+                    &preferred,
+                    pixels,
+                    style,
+                    Gdiplus::UnitPixel);
+            }
+
+            Gdiplus::FontFamily fallback(L"Segoe UI");
+
+            if (fallback.GetLastStatus() == Gdiplus::Ok)
+            {
+                return std::make_unique<Gdiplus::Font>(
+                    &fallback,
+                    pixels,
+                    style,
+                    Gdiplus::UnitPixel);
+            }
+
+            return std::make_unique<Gdiplus::Font>(
+                Gdiplus::FontFamily::GenericSansSerif(),
+                pixels,
+                style,
+                Gdiplus::UnitPixel);
+        }
+
     } // namespace
+
+    // --------------------------------------------------------------------
+    // GDI+ session
+    // --------------------------------------------------------------------
+
+    GdiplusSession::GdiplusSession()
+    {
+        Gdiplus::GdiplusStartupInput input;
+        ok_ = Gdiplus::GdiplusStartup(&token_, &input, nullptr) == Gdiplus::Ok;
+    }
+
+    GdiplusSession::~GdiplusSession()
+    {
+        if (ok_)
+        {
+            Gdiplus::GdiplusShutdown(token_);
+        }
+    }
+
+    // --------------------------------------------------------------------
+    // Construction
+    // --------------------------------------------------------------------
 
     ChessApp::ChessApp(HINSTANCE instance)
         : instance_(instance)
@@ -104,71 +372,151 @@ namespace chess_ui
             ReleaseDC(nullptr, screen);
         }
 
-        dpiScale_ = std::clamp(dpi / 96.0, 0.75, 2.0);
+        dpiScale_ = std::clamp(dpi / 96.0, 1.0, 3.0);
 
-        RECT workArea{};
+        fenBrush_ = CreateSolidBrush(kInputColourRef);
 
-        if (SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                &workArea,
-                0))
+        buttons_[static_cast<int>(ButtonId::NewGame)] = {ButtonId::NewGame, {}, true};
+        buttons_[static_cast<int>(ButtonId::Undo)] = {ButtonId::Undo, {}, false};
+        buttons_[static_cast<int>(ButtonId::Flip)] = {ButtonId::Flip, {}, false};
+        buttons_[static_cast<int>(ButtonId::Theme)] = {ButtonId::Theme, {}, false};
+        buttons_[static_cast<int>(ButtonId::CopyFen)] = {ButtonId::CopyFen, {}, false};
+        buttons_[static_cast<int>(ButtonId::LoadFen)] = {ButtonId::LoadFen, {}, false};
+
+        if (gdiplus_.ok())
         {
-            const double availableWidth =
-                static_cast<double>(workArea.right - workArea.left) * 0.92;
-            const double availableHeight =
-                static_cast<double>(workArea.bottom - workArea.top) * 0.92;
-
-            dpiScale_ = std::min(
-                {dpiScale_,
-                 availableWidth / kBaseClientWidth,
-                 availableHeight / kBaseClientHeight});
-
-            dpiScale_ = std::max(0.75, dpiScale_);
+            createFonts();
+            loadPieceImages();
         }
-
-        backgroundBrush_ = CreateSolidBrush(kBackgroundColour);
-        lightSquareBrush_ = CreateSolidBrush(kLightSquareColour);
-        darkSquareBrush_ = CreateSolidBrush(kDarkSquareColour);
-        selectedSquareBrush_ = CreateSolidBrush(kSelectedSquareColour);
-        lastMoveBrush_ = CreateSolidBrush(kLastMoveColour);
-        checkSquareBrush_ = CreateSolidBrush(kCheckSquareColour);
-        legalMoveBrush_ = CreateSolidBrush(kLegalMoveColour);
-
-        borderPen_ = CreatePen(
-            PS_SOLID,
-            std::max(1, scale(2)),
-            kBorderColour);
-
-        legalMovePen_ = CreatePen(
-            PS_SOLID,
-            std::max(1, scale(3)),
-            kLegalMoveColour);
     }
 
     ChessApp::~ChessApp()
     {
-        destroyResources();
+        if (backDc_ != nullptr)
+        {
+            SelectObject(backDc_, backOldBitmap_);
+            DeleteDC(backDc_);
+        }
+
+        if (backBitmap_ != nullptr)
+        {
+            DeleteObject(backBitmap_);
+        }
+
+        if (fenFont_ != nullptr)
+        {
+            DeleteObject(fenFont_);
+        }
+
+        if (fenBrush_ != nullptr)
+        {
+            DeleteObject(fenBrush_);
+        }
+
+        if (bigIcon_ != nullptr)
+        {
+            DestroyIcon(bigIcon_);
+        }
+
+        if (smallIcon_ != nullptr)
+        {
+            DestroyIcon(smallIcon_);
+        }
     }
 
     int ChessApp::scale(int value) const
     {
-        return std::max(
-            1,
-            static_cast<int>(std::lround(value * dpiScale_)));
+        return static_cast<int>(std::lround(value * dpiScale_));
     }
+
+    float ChessApp::scalef(float value) const
+    {
+        return static_cast<float>(value * dpiScale_);
+    }
+
+    void ChessApp::createFonts()
+    {
+        titleFont_ = makeFont(L"Segoe UI Semibold", scalef(19.0f), Gdiplus::FontStyleRegular);
+        bodyFont_ = makeFont(L"Segoe UI", scalef(14.0f), Gdiplus::FontStyleRegular);
+        bodyBoldFont_ = makeFont(L"Segoe UI Semibold", scalef(14.0f), Gdiplus::FontStyleRegular);
+        smallFont_ = makeFont(L"Segoe UI", scalef(12.5f), Gdiplus::FontStyleRegular);
+        buttonFont_ = makeFont(L"Segoe UI Semibold", scalef(14.5f), Gdiplus::FontStyleRegular);
+        overlayTitleFont_ = makeFont(L"Segoe UI", scalef(28.0f), Gdiplus::FontStyleBold);
+    }
+
+    void ChessApp::loadPieceImages()
+    {
+        for (int index = 0; index < 12; ++index)
+        {
+            HRSRC resource = FindResourceW(
+                instance_,
+                MAKEINTRESOURCEW(IDR_PIECE_BASE + index),
+                RT_RCDATA);
+
+            if (resource == nullptr)
+            {
+                continue;
+            }
+
+            HGLOBAL handle = LoadResource(instance_, resource);
+            const void *data = handle != nullptr ? LockResource(handle) : nullptr;
+            const DWORD size = SizeofResource(instance_, resource);
+
+            if (data == nullptr || size == 0)
+            {
+                continue;
+            }
+
+            IStream *stream = SHCreateMemStream(
+                static_cast<const BYTE *>(data),
+                size);
+
+            if (stream == nullptr)
+            {
+                continue;
+            }
+
+            {
+                // GDI+ requires the stream to outlive a bitmap created from
+                // it, so decode into an independent copy.
+                Gdiplus::Bitmap decoded(stream);
+
+                if (decoded.GetLastStatus() == Gdiplus::Ok)
+                {
+                    const INT width = static_cast<INT>(decoded.GetWidth());
+                    const INT height = static_cast<INT>(decoded.GetHeight());
+
+                    auto copy = std::make_unique<Gdiplus::Bitmap>(
+                        width,
+                        height,
+                        PixelFormat32bppPARGB);
+
+                    Gdiplus::Graphics g(copy.get());
+                    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+                    g.DrawImage(&decoded, 0, 0, width, height);
+
+                    pieceImages_[index] = std::move(copy);
+                }
+            }
+
+            stream->Release();
+        }
+    }
+
+    // --------------------------------------------------------------------
+    // Window setup
+    // --------------------------------------------------------------------
 
     bool ChessApp::registerWindowClass()
     {
         WNDCLASSEXW windowClass{};
         windowClass.cbSize = sizeof(windowClass);
-        windowClass.style = CS_HREDRAW | CS_VREDRAW;
         windowClass.lpfnWndProc = &ChessApp::windowProc;
         windowClass.hInstance = instance_;
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         windowClass.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
-        windowClass.hbrBackground = backgroundBrush_;
+        windowClass.hbrBackground = nullptr;
         windowClass.lpszClassName = kWindowClass;
 
         if (RegisterClassExW(&windowClass) != 0)
@@ -181,31 +529,55 @@ namespace chess_ui
 
     bool ChessApp::create(int showCommand)
     {
+        if (!gdiplus_.ok())
+        {
+            return false;
+        }
+
+        for (const auto &image : pieceImages_)
+        {
+            if (!image)
+            {
+                return false;
+            }
+        }
+
         if (!registerWindowClass())
         {
             return false;
         }
 
-        RECT windowRect{0, 0, clientWidth(), clientHeight()};
+        RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
 
-        const DWORD style =
-            WS_OVERLAPPED |
-            WS_CAPTION |
-            WS_SYSMENU |
-            WS_MINIMIZEBOX |
-            WS_CLIPCHILDREN;
+        const int workWidth = workArea.right - workArea.left;
+        const int workHeight = workArea.bottom - workArea.top;
 
+        const float chromeHeight =
+            2.0f * scalef(kMargin) + 2.0f * (scalef(kBarHeight) + scalef(kBarGap));
+        const float chromeWidth =
+            2.0f * scalef(kMargin) + scalef(kPanelGap) + scalef(kPanelWidth);
+
+        float boardSize = std::min(
+            workHeight * 0.84f - chromeHeight,
+            workWidth * 0.92f - chromeWidth);
+
+        boardSize = std::clamp(boardSize, 8.0f * scalef(kMinSquare), scalef(800.0f));
+
+        const int clientWidth = static_cast<int>(boardSize + chromeWidth);
+        const int clientHeight = static_cast<int>(
+            std::max(boardSize + chromeHeight, scalef(kMinPanelHeight) + 2.0f * scalef(kMargin)));
+
+        const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+
+        RECT windowRect{0, 0, clientWidth, clientHeight};
         AdjustWindowRectEx(&windowRect, style, FALSE, 0);
 
         const int width = windowRect.right - windowRect.left;
         const int height = windowRect.bottom - windowRect.top;
 
-        const int x = std::max(
-            0,
-            (GetSystemMetrics(SM_CXSCREEN) - width) / 2);
-        const int y = std::max(
-            0,
-            (GetSystemMetrics(SM_CYSCREEN) - height) / 2);
+        const int x = workArea.left + std::max(0, (workWidth - width) / 2);
+        const int y = workArea.top + std::max(0, (workHeight - height) / 2);
 
         window_ = CreateWindowExW(
             0,
@@ -226,10 +598,114 @@ namespace chess_ui
             return false;
         }
 
+        applyWindowTheme();
+
         ShowWindow(window_, showCommand);
         UpdateWindow(window_);
 
         return true;
+    }
+
+    void ChessApp::applyWindowTheme()
+    {
+        // Attribute values from dwmapi.h on recent SDKs; older MinGW headers
+        // do not define them all.
+        constexpr DWORD kUseImmersiveDarkMode = 20;
+        constexpr DWORD kUseImmersiveDarkModeLegacy = 19;
+        constexpr DWORD kCaptionColour = 35;
+        constexpr DWORD kTextColour = 36;
+
+        BOOL dark = TRUE;
+
+        if (FAILED(DwmSetWindowAttribute(window_, kUseImmersiveDarkMode, &dark, sizeof(dark))))
+        {
+            DwmSetWindowAttribute(window_, kUseImmersiveDarkModeLegacy, &dark, sizeof(dark));
+        }
+
+        COLORREF caption = kCaptionRef;
+        DwmSetWindowAttribute(window_, kCaptionColour, &caption, sizeof(caption));
+
+        COLORREF text = kCaptionTextRef;
+        DwmSetWindowAttribute(window_, kTextColour, &text, sizeof(text));
+    }
+
+    void ChessApp::createFenEdit()
+    {
+        fenFont_ = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            FW_NORMAL,
+            FALSE,
+            FALSE,
+            FALSE,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            FIXED_PITCH | FF_MODERN,
+            L"Consolas");
+
+        fenEdit_ = CreateWindowExW(
+            0,
+            L"EDIT",
+            L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            0,
+            0,
+            10,
+            10,
+            window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kFenEditId)),
+            instance_,
+            nullptr);
+
+        if (fenEdit_ == nullptr)
+        {
+            return;
+        }
+
+        SendMessageW(fenEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(fenFont_), TRUE);
+        SendMessageW(fenEdit_, EM_SETLIMITTEXT, 512, 0);
+
+        SetWindowLongPtrW(fenEdit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        fenEditOriginalProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            fenEdit_,
+            GWLP_WNDPROC,
+            reinterpret_cast<LONG_PTR>(&ChessApp::fenEditProc)));
+    }
+
+    void ChessApp::createWindowIcon()
+    {
+        Gdiplus::Bitmap *knight =
+            pieceImages_[pieceIndex({chess::PieceType::Knight, chess::Color::White})].get();
+
+        auto makeIcon = [knight](int size) -> HICON
+        {
+            auto scaled = scaleImage(knight, size);
+            HICON icon = nullptr;
+
+            if (scaled)
+            {
+                scaled->GetHICON(&icon);
+            }
+
+            return icon;
+        };
+
+        bigIcon_ = makeIcon(GetSystemMetrics(SM_CXICON));
+        smallIcon_ = makeIcon(GetSystemMetrics(SM_CXSMICON));
+
+        if (bigIcon_ != nullptr)
+        {
+            SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon_));
+        }
+
+        if (smallIcon_ != nullptr)
+        {
+            SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
+        }
     }
 
     int ChessApp::run()
@@ -238,15 +714,16 @@ namespace chess_ui
 
         while (GetMessageW(&message, nullptr, 0, 0) > 0)
         {
-            if (IsDialogMessageW(window_, &message) == 0)
-            {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
 
         return static_cast<int>(message.wParam);
     }
+
+    // --------------------------------------------------------------------
+    // Message handling
+    // --------------------------------------------------------------------
 
     LRESULT CALLBACK ChessApp::windowProc(
         HWND window,
@@ -278,6 +755,74 @@ namespace chess_ui
         return DefWindowProcW(window, message, wParam, lParam);
     }
 
+    LRESULT CALLBACK ChessApp::fenEditProc(
+        HWND window,
+        UINT message,
+        WPARAM wParam,
+        LPARAM lParam)
+    {
+        ChessApp *app = reinterpret_cast<ChessApp *>(
+            GetWindowLongPtrW(window, GWLP_USERDATA));
+
+        if (app == nullptr || app->fenEditOriginalProc_ == nullptr)
+        {
+            return DefWindowProcW(window, message, wParam, lParam);
+        }
+
+        switch (message)
+        {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN)
+            {
+                app->loadFenFromEdit();
+                return 0;
+            }
+
+            if (wParam == VK_ESCAPE)
+            {
+                SetFocus(app->window_);
+                return 0;
+            }
+
+            if (wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0)
+            {
+                SendMessageW(window, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            break;
+
+        case WM_CHAR:
+            // Suppress the default beep for Enter, Escape and Ctrl+A.
+            if (wParam == L'\r' || wParam == L'\n' || wParam == 0x1B || wParam == 0x01)
+            {
+                return 0;
+            }
+            break;
+
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        {
+            const LRESULT result = CallWindowProcW(
+                app->fenEditOriginalProc_, window, message, wParam, lParam);
+
+            if (message == WM_KILLFOCUS)
+            {
+                // Show the current position again if editing was abandoned.
+                const std::wstring fen = toWide(app->game_.getFEN());
+                SetWindowTextW(window, fen.c_str());
+            }
+
+            app->invalidatePanel();
+            return result;
+        }
+
+        default:
+            break;
+        }
+
+        return CallWindowProcW(app->fenEditOriginalProc_, window, message, wParam, lParam);
+    }
+
     LRESULT ChessApp::handleMessage(
         HWND window,
         UINT message,
@@ -288,16 +833,40 @@ namespace chess_ui
         {
         case WM_CREATE:
             window_ = window;
-            createFonts();
-            createControls();
-            refresh();
+            createFenEdit();
+            createWindowIcon();
+            updateLayout();
+            onGameChanged();
             return 0;
+
+        case WM_SIZE:
+            updateLayout();
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+
+        case WM_GETMINMAXINFO:
+        {
+            MINMAXINFO *info = reinterpret_cast<MINMAXINFO *>(lParam);
+
+            RECT minimum{
+                0,
+                0,
+                static_cast<LONG>(2.0f * scalef(kMargin) + 8.0f * scalef(kMinSquare) +
+                                  scalef(kPanelGap) + scalef(kPanelWidth)),
+                static_cast<LONG>(2.0f * scalef(kMargin) + scalef(kMinPanelHeight))};
+
+            AdjustWindowRectEx(&minimum, WS_OVERLAPPEDWINDOW, FALSE, 0);
+
+            info->ptMinTrackSize.x = minimum.right - minimum.left;
+            info->ptMinTrackSize.y = minimum.bottom - minimum.top;
+            return 0;
+        }
 
         case WM_PAINT:
         {
             PAINTSTRUCT paint{};
             HDC deviceContext = BeginPaint(window, &paint);
-            onPaint(deviceContext);
+            onPaint(deviceContext, paint.rcPaint);
             EndPaint(window, &paint);
             return 0;
         }
@@ -305,374 +874,478 @@ namespace chess_ui
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_CTLCOLORSTATIC:
-        {
-            HDC deviceContext = reinterpret_cast<HDC>(wParam);
-            SetBkMode(deviceContext, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(backgroundBrush_);
-        }
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lParam) == fenEdit_)
+            {
+                HDC deviceContext = reinterpret_cast<HDC>(wParam);
+                SetTextColor(deviceContext, kInputTextRef);
+                SetBkColor(deviceContext, kInputColourRef);
+                return reinterpret_cast<LRESULT>(fenBrush_);
+            }
+            break;
 
         case WM_LBUTTONDOWN:
-            onLeftButtonDown(
-                GET_X_LPARAM(lParam),
-                GET_Y_LPARAM(lParam));
-            return 0;
-
-        case WM_COMMAND:
-            onCommand(LOWORD(wParam));
-            return 0;
-
-        case WM_KEYDOWN:
         {
-            const bool controlDown =
-                (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
 
-            if (controlDown && wParam == 'Z')
+            if (fenEdit_ != nullptr && contains(layout_.fenBox, x, y))
             {
-                undoMove();
-            }
-            else if (controlDown && wParam == 'N')
-            {
-                newGame();
-            }
-            else if (wParam == VK_ESCAPE)
-            {
-                selectedSquare_ = chess::NoSquare;
-                InvalidateRect(window_, nullptr, FALSE);
+                SetFocus(fenEdit_);
+                return 0;
             }
 
+            SetFocus(window_);
+            onMouseDown(x, y);
             return 0;
         }
 
+        case WM_MOUSEMOVE:
+            if (!trackingMouse_)
+            {
+                TRACKMOUSEEVENT track{};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = window_;
+                trackingMouse_ = TrackMouseEvent(&track) != FALSE;
+            }
+
+            onMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+
+        case WM_MOUSELEAVE:
+            trackingMouse_ = false;
+            mouse_ = POINT{-1, -1};
+
+            if (hoveredButton_ || overlayButtonHovered_)
+            {
+                hoveredButton_.reset();
+                overlayButtonHovered_ = false;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            else if (promotion_)
+            {
+                invalidateBoard();
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            onMouseUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (reinterpret_cast<HWND>(lParam) != window_)
+            {
+                if (drag_.pressed)
+                {
+                    drag_ = DragState{};
+                    invalidateBoard();
+                }
+
+                if (pressedButton_)
+                {
+                    pressedButton_.reset();
+                    invalidatePanel();
+                }
+            }
+            return 0;
+
+        case WM_MOUSEWHEEL:
+        {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(window_, &point);
+            onMouseWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam));
+            return 0;
+        }
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT &&
+                reinterpret_cast<HWND>(wParam) == window_ &&
+                onSetCursor())
+            {
+                return TRUE;
+            }
+            break;
+
+        case WM_KEYDOWN:
+            onKeyDown(wParam);
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == kAnimationTimer)
+            {
+                onAnimationTick();
+            }
+            else if (wParam == kCopiedTimer)
+            {
+                KillTimer(window_, kCopiedTimer);
+                showCopied_ = false;
+                invalidatePanel();
+            }
+            return 0;
+
         case WM_DESTROY:
+            KillTimer(window_, kAnimationTimer);
+            KillTimer(window_, kCopiedTimer);
             PostQuitMessage(0);
             return 0;
 
         default:
-            return DefWindowProcW(window, message, wParam, lParam);
+            break;
         }
+
+        return DefWindowProcW(window, message, wParam, lParam);
     }
 
-    void ChessApp::createFonts()
+    // --------------------------------------------------------------------
+    // Layout
+    // --------------------------------------------------------------------
+
+    void ChessApp::updateLayout()
     {
-        auto makeFont = [this](
-                            int height,
-                            int weight,
-                            const wchar_t *face)
+        if (window_ == nullptr)
         {
-            return CreateFontW(
-                -scale(height),
-                0,
-                0,
-                0,
-                weight,
-                FALSE,
-                FALSE,
-                FALSE,
-                DEFAULT_CHARSET,
-                OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                DEFAULT_PITCH | FF_DONTCARE,
-                face);
+            return;
+        }
+
+        RECT client{};
+        GetClientRect(window_, &client);
+
+        const float width = static_cast<float>(client.right);
+        const float height = static_cast<float>(client.bottom);
+
+        const float margin = scalef(kMargin);
+        const float barHeight = scalef(kBarHeight);
+        const float barGap = scalef(kBarGap);
+        const float panelGap = scalef(kPanelGap);
+        const float panelWidth = scalef(kPanelWidth);
+
+        const float availableHeight = height - 2.0f * margin - 2.0f * (barHeight + barGap);
+        const float availableWidth = width - 2.0f * margin - panelGap - panelWidth;
+
+        const int square = std::max(
+            scale(24),
+            static_cast<int>(std::floor(std::min(availableHeight, availableWidth) / 8.0f)));
+
+        const float boardPixels = static_cast<float>(square * 8);
+        const float contentWidth = boardPixels + panelGap + panelWidth;
+        const float blockHeight = boardPixels + 2.0f * (barHeight + barGap);
+
+        const float left = std::max(margin, std::floor((width - contentWidth) / 2.0f));
+        const float top = std::max(margin, std::floor((height - blockHeight) / 2.0f));
+
+        Layout layout;
+        layout.square = square;
+        layout.topBar = RectF(left, top, boardPixels, barHeight);
+        layout.board = RectF(left, top + barHeight + barGap, boardPixels, boardPixels);
+        layout.bottomBar = RectF(
+            left,
+            layout.board.Y + boardPixels + barGap,
+            boardPixels,
+            barHeight);
+        layout.leftArea = RectF(
+            left - scalef(18.0f),
+            top - scalef(8.0f),
+            boardPixels + scalef(36.0f),
+            blockHeight + scalef(26.0f));
+
+        const float panelHeight = std::max(blockHeight, scalef(kMinPanelHeight));
+        layout.panel = RectF(left + boardPixels + panelGap, top, panelWidth, panelHeight);
+
+        const float px = layout.panel.X;
+        const float gap = scalef(kCardGap);
+
+        layout.statusCard = RectF(px, top, panelWidth, scalef(kStatusHeight));
+
+        const float fenHeight = scalef(kFenCardHeight);
+        layout.fenCard = RectF(
+            px,
+            layout.panel.Y + layout.panel.Height - fenHeight,
+            panelWidth,
+            fenHeight);
+
+        const float buttonHeight = scalef(kButtonHeight);
+        const float buttonGap = scalef(8.0f);
+        const float buttonWidth = (panelWidth - buttonGap) / 2.0f;
+        const float buttonsTop = layout.fenCard.Y - gap - (2.0f * buttonHeight + buttonGap);
+
+        const float movesTop = layout.statusCard.Y + layout.statusCard.Height + gap;
+        layout.movesCard = RectF(
+            px,
+            movesTop,
+            panelWidth,
+            std::max(scalef(80.0f), buttonsTop - gap - movesTop));
+
+        const float headerHeight = scalef(kMovesHeaderHeight);
+        layout.movesArea = RectF(
+            layout.movesCard.X,
+            layout.movesCard.Y + headerHeight,
+            layout.movesCard.Width,
+            std::max(0.0f, layout.movesCard.Height - headerHeight - scalef(6.0f)));
+
+        auto setButton = [this](ButtonId id, RectF rect)
+        {
+            buttons_[static_cast<int>(id)].rect = rect;
         };
 
-        pieceFont_ = makeFont(48, FW_NORMAL, L"Segoe UI Symbol");
-        uiFont_ = makeFont(15, FW_NORMAL, L"Segoe UI");
-        statusFont_ = makeFont(16, FW_SEMIBOLD, L"Segoe UI");
-        smallFont_ = makeFont(13, FW_NORMAL, L"Segoe UI");
-        monoFont_ = makeFont(13, FW_NORMAL, L"Consolas");
-    }
+        setButton(ButtonId::NewGame, RectF(px, buttonsTop, buttonWidth, buttonHeight));
+        setButton(ButtonId::Undo, RectF(px + buttonWidth + buttonGap, buttonsTop, buttonWidth, buttonHeight));
+        setButton(ButtonId::Flip, RectF(px, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
+        setButton(ButtonId::Theme, RectF(px + buttonWidth + buttonGap, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
 
-    HWND ChessApp::createControl(
-        const wchar_t *className,
-        const wchar_t *text,
-        DWORD style,
-        DWORD extendedStyle,
-        int x,
-        int y,
-        int width,
-        int height,
-        int id,
-        HFONT font)
-    {
-        HWND control = CreateWindowExW(
-            extendedStyle,
-            className,
-            text,
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            width,
-            height,
-            window_,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-            instance_,
-            nullptr);
+        const float pad = scalef(14.0f);
+        layout.fenBox = RectF(
+            layout.fenCard.X + pad,
+            layout.fenCard.Y + pad + scalef(24.0f),
+            panelWidth - 2.0f * pad,
+            scalef(34.0f));
 
-        if (control != nullptr && font != nullptr)
+        const float fenButtonsTop = layout.fenBox.Y + layout.fenBox.Height + scalef(10.0f);
+        const float fenButtonHeight = scalef(36.0f);
+        const float fenButtonWidth = (layout.fenBox.Width - buttonGap) / 2.0f;
+
+        setButton(ButtonId::CopyFen, RectF(layout.fenBox.X, fenButtonsTop, fenButtonWidth, fenButtonHeight));
+        setButton(ButtonId::LoadFen, RectF(layout.fenBox.X + fenButtonWidth + buttonGap, fenButtonsTop, fenButtonWidth, fenButtonHeight));
+
+        if (square != layout_.square)
         {
-            SendMessageW(
-                control,
-                WM_SETFONT,
-                reinterpret_cast<WPARAM>(font),
-                TRUE);
+            boardCacheValid_ = false;
         }
 
-        return control;
-    }
-
-    void ChessApp::createControls()
-    {
-        const int px = panelX();
-        const int pw = panelWidth();
-        const int gap = scale(8);
-        const int buttonWidth = (pw - gap) / 2;
-        const int buttonHeight = scale(30);
-
-        statusLabel_ = createControl(
-            L"STATIC",
-            L"",
-            SS_LEFT | SS_NOPREFIX,
-            0,
-            px,
-            boardY(),
-            pw,
-            scale(48),
-            0,
-            statusFont_);
-
-        newButton_ = createControl(
-            L"BUTTON",
-            L"New Game",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            0,
-            px,
-            scale(92),
-            buttonWidth,
-            buttonHeight,
-            ID_NEW_GAME,
-            uiFont_);
-
-        undoButton_ = createControl(
-            L"BUTTON",
-            L"Undo",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            0,
-            px + buttonWidth + gap,
-            scale(92),
-            buttonWidth,
-            buttonHeight,
-            ID_UNDO,
-            uiFont_);
-
-        flipButton_ = createControl(
-            L"BUTTON",
-            L"Flip Board",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            0,
-            px,
-            scale(130),
-            buttonWidth,
-            buttonHeight,
-            ID_FLIP,
-            uiFont_);
-
-        copyFenButton_ = createControl(
-            L"BUTTON",
-            L"Copy FEN",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            0,
-            px + buttonWidth + gap,
-            scale(130),
-            buttonWidth,
-            buttonHeight,
-            ID_COPY_FEN,
-            uiFont_);
-
-        fenLabel_ = createControl(
-            L"STATIC",
-            L"Position (FEN)",
-            SS_LEFT | SS_NOPREFIX,
-            0,
-            px,
-            scale(172),
-            pw,
-            scale(18),
-            0,
-            uiFont_);
-
-        fenEdit_ = createControl(
-            L"EDIT",
-            L"",
-            ES_MULTILINE | ES_AUTOVSCROLL | WS_TABSTOP,
-            WS_EX_CLIENTEDGE,
-            px,
-            scale(192),
-            pw,
-            scale(40),
-            ID_FEN_EDIT,
-            monoFont_);
-
-        loadFenButton_ = createControl(
-            L"BUTTON",
-            L"Load FEN",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            0,
-            px,
-            scale(240),
-            pw,
-            buttonHeight,
-            ID_LOAD_FEN,
-            uiFont_);
-
-        movesLabel_ = createControl(
-            L"STATIC",
-            L"Move history",
-            SS_LEFT | SS_NOPREFIX,
-            0,
-            px,
-            scale(282),
-            pw,
-            scale(18),
-            0,
-            uiFont_);
-
-        moveList_ = createControl(
-            L"EDIT",
-            L"",
-            ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
-                WS_VSCROLL | WS_TABSTOP,
-            WS_EX_CLIENTEDGE,
-            px,
-            scale(302),
-            pw,
-            clientHeight() - scale(302) - scale(28),
-            0,
-            monoFont_);
+        layout_ = layout;
+        scrollMovesToEnd();
 
         if (fenEdit_ != nullptr)
         {
-            SendMessageW(fenEdit_, EM_SETLIMITTEXT, 512, 0);
+            const int editHeight = scale(18);
+            const RECT box = toRect(layout_.fenBox);
+            const int inset = scale(10);
+
+            MoveWindow(
+                fenEdit_,
+                box.left + inset,
+                box.top + ((box.bottom - box.top) - editHeight) / 2,
+                (box.right - box.left) - 2 * inset,
+                editHeight,
+                TRUE);
         }
     }
 
-    void ChessApp::destroyResources()
+    void ChessApp::ensureBackBuffer(int width, int height)
     {
-        auto deleteFont = [](HFONT &font)
+        if (backDc_ != nullptr && width <= backWidth_ && height <= backHeight_)
         {
-            if (font != nullptr)
-            {
-                DeleteObject(font);
-                font = nullptr;
-            }
-        };
+            return;
+        }
 
-        auto deleteBrush = [](HBRUSH &brush)
+        const int newWidth = std::max(width, backWidth_);
+        const int newHeight = std::max(height, backHeight_);
+
+        if (backDc_ == nullptr)
         {
-            if (brush != nullptr)
-            {
-                DeleteObject(brush);
-                brush = nullptr;
-            }
-        };
+            HDC screen = GetDC(window_);
+            backDc_ = CreateCompatibleDC(screen);
+            ReleaseDC(window_, screen);
+        }
 
-        auto deletePen = [](HPEN &pen)
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = newWidth;
+        info.bmiHeader.biHeight = -newHeight;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+
+        void *bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(backDc_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+
+        if (bitmap == nullptr)
         {
-            if (pen != nullptr)
+            return;
+        }
+
+        HGDIOBJ previous = SelectObject(backDc_, bitmap);
+
+        if (backBitmap_ == nullptr)
+        {
+            backOldBitmap_ = previous;
+        }
+        else
+        {
+            DeleteObject(backBitmap_);
+        }
+
+        backBitmap_ = bitmap;
+        backWidth_ = newWidth;
+        backHeight_ = newHeight;
+
+        // Device-optimised bitmaps are tied to the target surface.
+        boardSprite_.cached.reset();
+
+        for (Sprite &sprite : pieceSprites_)
+        {
+            sprite.cached.reset();
+        }
+
+        for (Sprite &sprite : smallPieceSprites_)
+        {
+            sprite.cached.reset();
+        }
+    }
+
+    void ChessApp::rebuildPieceCache()
+    {
+        const int square = layout_.square;
+        const int small = std::max(8, static_cast<int>(std::lround(scalef(19.0f))));
+
+        if (square != cachedSquareSize_)
+        {
+            for (int index = 0; index < 12; ++index)
             {
-                DeleteObject(pen);
-                pen = nullptr;
+                pieceSprites_[index].bitmap = scaleImage(pieceImages_[index].get(), square);
+                pieceSprites_[index].cached.reset();
             }
-        };
 
-        deleteFont(uiFont_);
-        deleteFont(statusFont_);
-        deleteFont(pieceFont_);
-        deleteFont(smallFont_);
-        deleteFont(monoFont_);
+            cachedSquareSize_ = square;
+        }
 
-        deleteBrush(backgroundBrush_);
-        deleteBrush(lightSquareBrush_);
-        deleteBrush(darkSquareBrush_);
-        deleteBrush(selectedSquareBrush_);
-        deleteBrush(lastMoveBrush_);
-        deleteBrush(checkSquareBrush_);
-        deleteBrush(legalMoveBrush_);
+        if (small != cachedSmallSize_)
+        {
+            for (int index = 0; index < 12; ++index)
+            {
+                smallPieceSprites_[index].bitmap = scaleImage(pieceImages_[index].get(), small);
+                smallPieceSprites_[index].cached.reset();
+            }
 
-        deletePen(borderPen_);
-        deletePen(legalMovePen_);
+            cachedSmallSize_ = small;
+        }
     }
 
-    int ChessApp::boardX() const
+    void ChessApp::rebuildBoardCache()
     {
-        return scale(kBoardX);
+        const int square = layout_.square;
+        const int size = square * 8;
+
+        if (size <= 0)
+        {
+            return;
+        }
+
+        const ThemeDef &theme = kThemes[themeIndex_ % kThemeCount];
+
+        auto bitmap = std::make_unique<Gdiplus::Bitmap>(size, size, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(bitmap.get());
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        Gdiplus::SolidBrush lightBrush(theme.light);
+        Gdiplus::SolidBrush darkBrush(theme.dark);
+
+        g.FillRectangle(&lightBrush, 0, 0, size, size);
+
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int column = 0; column < 8; ++column)
+            {
+                if ((row + column) % 2 == 1)
+                {
+                    g.FillRectangle(&darkBrush, column * square, row * square, square, square);
+                }
+            }
+        }
+
+        coordinateFont_ = makeFont(
+            L"Segoe UI Semibold",
+            std::max(scalef(9.0f), square * 0.17f),
+            Gdiplus::FontStyleRegular);
+
+        const float pad = square * 0.06f;
+
+        for (int index = 0; index < 8; ++index)
+        {
+            // Rank numbers down the left edge.
+            {
+                const int row = index;
+                const int rank = flipped_ ? row : 7 - row;
+                const bool darkSquare = row % 2 == 1;
+                const wchar_t label[2] = {static_cast<wchar_t>(L'1' + rank), L'\0'};
+
+                drawText(
+                    g,
+                    label,
+                    coordinateFont_.get(),
+                    darkSquare ? theme.light : theme.dark,
+                    RectF(pad, row * square + pad * 0.5f, square, square),
+                    Gdiplus::StringAlignmentNear,
+                    Gdiplus::StringAlignmentNear);
+            }
+
+            // File letters along the bottom edge.
+            {
+                const int column = index;
+                const int file = flipped_ ? 7 - column : column;
+                const bool darkSquare = (7 + column) % 2 == 1;
+                const wchar_t label[2] = {static_cast<wchar_t>(L'a' + file), L'\0'};
+
+                drawText(
+                    g,
+                    label,
+                    coordinateFont_.get(),
+                    darkSquare ? theme.light : theme.dark,
+                    RectF(column * square, 7 * square, square - pad, square - pad * 0.3f),
+                    Gdiplus::StringAlignmentFar,
+                    Gdiplus::StringAlignmentFar);
+            }
+        }
+
+        boardSprite_.bitmap = std::move(bitmap);
+        boardSprite_.cached.reset();
+        boardCacheValid_ = true;
     }
 
-    int ChessApp::boardY() const
+    void ChessApp::invalidateBoard()
     {
-        return scale(kBoardY);
+        if (window_ == nullptr)
+        {
+            return;
+        }
+
+        const RECT rect = toRect(layout_.leftArea);
+        InvalidateRect(window_, &rect, FALSE);
     }
 
-    int ChessApp::squareSize() const
+    void ChessApp::invalidatePanel()
     {
-        return scale(kSquareSize);
+        if (window_ == nullptr)
+        {
+            return;
+        }
+
+        const RECT rect = toRect(inflated(layout_.panel, scalef(4.0f)));
+        InvalidateRect(window_, &rect, FALSE);
     }
 
-    int ChessApp::boardPixels() const
+    int ChessApp::visualColumn(int file) const
     {
-        return squareSize() * 8;
+        return flipped_ ? 7 - file : file;
     }
 
-    int ChessApp::panelX() const
+    int ChessApp::visualRow(int rank) const
     {
-        return boardX() + boardPixels() + scale(kPanelGap);
-    }
-
-    int ChessApp::panelWidth() const
-    {
-        return scale(kPanelWidth);
-    }
-
-    int ChessApp::clientWidth() const
-    {
-        return panelX() + panelWidth() + scale(kRightMargin);
-    }
-
-    int ChessApp::clientHeight() const
-    {
-        return boardY() + boardPixels() + scale(kBottomMargin);
-    }
-
-    int ChessApp::visualColumn(chess::Square square) const
-    {
-        return flipped_
-                   ? 7 - static_cast<int>(chess::fileOf(square))
-                   : static_cast<int>(chess::fileOf(square));
-    }
-
-    int ChessApp::visualRow(chess::Square square) const
-    {
-        return flipped_
-                   ? static_cast<int>(chess::rankOf(square))
-                   : 7 - static_cast<int>(chess::rankOf(square));
+        return flipped_ ? rank : 7 - rank;
     }
 
     chess::Square ChessApp::squareAt(int x, int y) const
     {
-        const int size = squareSize();
-        const int left = boardX();
-        const int top = boardY();
-
-        if (x < left || y < top ||
-            x >= left + boardPixels() ||
-            y >= top + boardPixels())
+        if (!contains(layout_.board, x, y) || layout_.square <= 0)
         {
             return chess::NoSquare;
         }
 
-        const int column = (x - left) / size;
-        const int row = (y - top) / size;
+        const int column = std::clamp(
+            static_cast<int>((x - layout_.board.X) / layout_.square), 0, 7);
+        const int row = std::clamp(
+            static_cast<int>((y - layout_.board.Y) / layout_.square), 0, 7);
 
         const int file = flipped_ ? 7 - column : column;
         const int rank = flipped_ ? row : 7 - row;
@@ -682,243 +1355,327 @@ namespace chess_ui
             static_cast<std::uint8_t>(rank));
     }
 
-    RECT ChessApp::squareRect(chess::Square square) const
+    RectF ChessApp::squareRect(chess::Square square) const
     {
-        const int size = squareSize();
-        const int left = boardX() + visualColumn(square) * size;
-        const int top = boardY() + visualRow(square) * size;
+        const float size = static_cast<float>(layout_.square);
 
-        RECT rect{left, top, left + size, top + size};
-        return rect;
+        return RectF(
+            layout_.board.X + visualColumn(chess::fileOf(square)) * size,
+            layout_.board.Y + visualRow(chess::rankOf(square)) * size,
+            size,
+            size);
     }
 
-    void ChessApp::onPaint(HDC deviceContext)
+    Gdiplus::PointF ChessApp::toPixels(BoardPoint point) const
+    {
+        const float size = static_cast<float>(layout_.square);
+        const float column = flipped_ ? 7.0f - point.file : point.file;
+        const float row = flipped_ ? point.rank : 7.0f - point.rank;
+
+        return Gdiplus::PointF(
+            layout_.board.X + column * size,
+            layout_.board.Y + row * size);
+    }
+
+    ChessApp::BoardPoint ChessApp::toBoardPoint(float left, float top) const
+    {
+        const float size = static_cast<float>(std::max(1, layout_.square));
+        const float column = (left - layout_.board.X) / size;
+        const float row = (top - layout_.board.Y) / size;
+
+        BoardPoint point;
+        point.file = flipped_ ? 7.0f - column : column;
+        point.rank = flipped_ ? row : 7.0f - row;
+        return point;
+    }
+
+    ChessApp::BoardPoint ChessApp::squarePoint(chess::Square square)
+    {
+        BoardPoint point;
+        point.file = static_cast<float>(chess::fileOf(square));
+        point.rank = static_cast<float>(chess::rankOf(square));
+        return point;
+    }
+
+    // --------------------------------------------------------------------
+    // Painting
+    // --------------------------------------------------------------------
+
+    void ChessApp::onPaint(HDC deviceContext, const RECT &dirty)
     {
         RECT client{};
         GetClientRect(window_, &client);
 
-        if (client.right <= 0 || client.bottom <= 0)
+        if (client.right <= 0 || client.bottom <= 0 ||
+            dirty.right <= dirty.left || dirty.bottom <= dirty.top)
         {
             return;
         }
 
-        HDC memoryContext = CreateCompatibleDC(deviceContext);
-        HBITMAP bitmap = CreateCompatibleBitmap(
-            deviceContext,
-            client.right,
-            client.bottom);
+        ensureBackBuffer(client.right, client.bottom);
 
-        if (memoryContext == nullptr || bitmap == nullptr)
+        if (backDc_ == nullptr || backBitmap_ == nullptr)
         {
-            if (bitmap != nullptr)
-            {
-                DeleteObject(bitmap);
-            }
-
-            if (memoryContext != nullptr)
-            {
-                DeleteDC(memoryContext);
-            }
-
             return;
         }
 
-        HGDIOBJ oldBitmap = SelectObject(memoryContext, bitmap);
+        rebuildPieceCache();
 
-        FillRect(memoryContext, &client, backgroundBrush_);
-        drawBoard(memoryContext);
+        if (!boardCacheValid_)
+        {
+            rebuildBoardCache();
+        }
+
+        {
+            Gdiplus::Graphics g(backDc_);
+            g.SetClip(Gdiplus::Rect(
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top));
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+
+            drawBackground(g, dirty);
+
+            const RectF dirtyRect(
+                static_cast<float>(dirty.left),
+                static_cast<float>(dirty.top),
+                static_cast<float>(dirty.right - dirty.left),
+                static_cast<float>(dirty.bottom - dirty.top));
+
+            if (dirtyRect.IntersectsWith(layout_.leftArea))
+            {
+                const chess::Color top = flipped_ ? chess::Color::White : chess::Color::Black;
+                drawPlayerBar(g, layout_.topBar, top);
+                drawPlayerBar(g, layout_.bottomBar, chess::opposite(top));
+                drawBoard(g);
+            }
+
+            if (dirtyRect.IntersectsWith(inflated(layout_.panel, scalef(4.0f))))
+            {
+                drawPanel(g);
+            }
+        }
 
         BitBlt(
             deviceContext,
-            0,
-            0,
-            client.right,
-            client.bottom,
-            memoryContext,
-            0,
-            0,
+            dirty.left,
+            dirty.top,
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top,
+            backDc_,
+            dirty.left,
+            dirty.top,
             SRCCOPY);
-
-        SelectObject(memoryContext, oldBitmap);
-        DeleteObject(bitmap);
-        DeleteDC(memoryContext);
     }
 
-    void ChessApp::drawBoard(HDC hdc)
+    void ChessApp::drawBackground(Gdiplus::Graphics &g, const RECT &dirty)
     {
-        for (int row = 0; row < 8; ++row)
+        Gdiplus::SolidBrush brush(kBackground);
+        g.FillRectangle(
+            &brush,
+            Gdiplus::Rect(dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top));
+    }
+
+    void ChessApp::drawSprite(
+        Gdiplus::Graphics &g,
+        const Sprite &sprite,
+        float x,
+        float y,
+        float alpha)
+    {
+        if (!sprite.bitmap || alpha <= 0.0f)
         {
-            for (int column = 0; column < 8; ++column)
-            {
-                const int file = flipped_ ? 7 - column : column;
-                const int rank = flipped_ ? row : 7 - row;
-
-                const chess::Square square = chess::makeSquare(
-                    static_cast<std::uint8_t>(file),
-                    static_cast<std::uint8_t>(rank));
-
-                RECT rect = squareRect(square);
-
-                const bool dark = (file + rank) % 2 == 0;
-
-                FillRect(
-                    hdc,
-                    &rect,
-                    dark ? darkSquareBrush_ : lightSquareBrush_);
-            }
+            return;
         }
 
-        drawHighlights(hdc);
-        drawPieces(hdc);
-        drawLegalMarkers(hdc);
+        const INT left = static_cast<INT>(std::lround(x));
+        const INT top = static_cast<INT>(std::lround(y));
+        const INT width = static_cast<INT>(sprite.bitmap->GetWidth());
+        const INT height = static_cast<INT>(sprite.bitmap->GetHeight());
 
-        HGDIOBJ oldPen = SelectObject(hdc, borderPen_);
-        HGDIOBJ oldBrush = SelectObject(
-            hdc,
-            GetStockObject(NULL_BRUSH));
+        if (alpha >= 0.999f)
+        {
+            if (!sprite.cached)
+            {
+                sprite.cached = std::make_unique<Gdiplus::CachedBitmap>(sprite.bitmap.get(), &g);
+            }
 
-        Rectangle(
-            hdc,
-            boardX(),
-            boardY(),
-            boardX() + boardPixels() + 1,
-            boardY() + boardPixels() + 1);
+            if (sprite.cached && sprite.cached->GetLastStatus() == Gdiplus::Ok &&
+                g.DrawCachedBitmap(sprite.cached.get(), left, top) == Gdiplus::Ok)
+            {
+                return;
+            }
 
-        SelectObject(hdc, oldBrush);
-        SelectObject(hdc, oldPen);
+            g.DrawImage(sprite.bitmap.get(), left, top, width, height);
+            return;
+        }
 
-        drawCoordinates(hdc);
+        Gdiplus::ColorMatrix matrix{};
+
+        for (int i = 0; i < 5; ++i)
+        {
+            matrix.m[i][i] = 1.0f;
+        }
+
+        matrix.m[3][3] = std::clamp(alpha, 0.0f, 1.0f);
+
+        Gdiplus::ImageAttributes attributes;
+        attributes.SetColorMatrix(&matrix);
+
+        g.DrawImage(
+            sprite.bitmap.get(),
+            Gdiplus::Rect(left, top, width, height),
+            0,
+            0,
+            width,
+            height,
+            Gdiplus::UnitPixel,
+            &attributes);
     }
 
-    void ChessApp::drawHighlights(HDC hdc)
+    void ChessApp::drawText(
+        Gdiplus::Graphics &g,
+        const std::wstring &text,
+        const Gdiplus::Font *font,
+        Color color,
+        const RectF &rect,
+        Gdiplus::StringAlignment horizontal,
+        Gdiplus::StringAlignment vertical)
     {
-        auto fillSquare = [this, hdc](
-                              chess::Square square,
-                              HBRUSH brush)
+        if (font == nullptr || text.empty())
         {
-            RECT rect = squareRect(square);
-            FillRect(hdc, &rect, brush);
-        };
+            return;
+        }
+
+        Gdiplus::StringFormat format;
+        format.SetAlignment(horizontal);
+        format.SetLineAlignment(vertical);
+        format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::SolidBrush brush(color);
+        g.DrawString(text.c_str(), static_cast<INT>(text.size()), font, rect, &format, &brush);
+    }
+
+    const Sprite *ChessApp::pieceSprite(chess::Piece piece) const
+    {
+        if (piece.isEmpty())
+        {
+            return nullptr;
+        }
+
+        return &pieceSprites_[pieceIndex(piece)];
+    }
+
+    const Sprite *ChessApp::smallPieceSprite(chess::Piece piece) const
+    {
+        if (piece.isEmpty())
+        {
+            return nullptr;
+        }
+
+        return &smallPieceSprites_[pieceIndex(piece)];
+    }
+
+    void ChessApp::drawBoard(Gdiplus::Graphics &g)
+    {
+        drawShadow(g, layout_.board, scalef(4.0f), scalef(10.0f), scalef(4.0f));
+
+        drawSprite(g, boardSprite_, layout_.board.X, layout_.board.Y);
+
+        drawHighlights(g);
+        drawLegalMarkers(g);
+        drawPieces(g);
+        drawPromotionChooser(g);
+        drawGameOverOverlay(g);
+        drawDraggedPiece(g);
+    }
+
+    void ChessApp::drawHighlights(Gdiplus::Graphics &g)
+    {
+        Gdiplus::SolidBrush highlight(kHighlight);
 
         if (const std::optional<chess::Move> last = game_.lastMove())
         {
-            fillSquare(last->from, lastMoveBrush_);
-            fillSquare(last->to, lastMoveBrush_);
-        }
-
-        if (game_.isInCheck())
-        {
-            chess::Square kingSquare = chess::NoSquare;
-
-            for (chess::Square square = 0; square < 64; ++square)
-            {
-                const chess::Piece piece =
-                    game_.position().pieceAt(square);
-
-                if (piece.type == chess::PieceType::King &&
-                    piece.color == game_.sideToMove())
-                {
-                    kingSquare = square;
-                    break;
-                }
-            }
-
-            if (chess::isValidSquare(kingSquare))
-            {
-                fillSquare(kingSquare, checkSquareBrush_);
-            }
+            g.FillRectangle(&highlight, squareRect(last->from));
+            g.FillRectangle(&highlight, squareRect(last->to));
         }
 
         if (chess::isValidSquare(selectedSquare_))
         {
-            fillSquare(selectedSquare_, selectedSquareBrush_);
+            g.FillRectangle(&highlight, squareRect(selectedSquare_));
         }
-    }
 
-    void ChessApp::drawPieces(HDC hdc)
-    {
-        HGDIOBJ oldFont = SelectObject(hdc, pieceFont_);
-        const int oldBackgroundMode = SetBkMode(hdc, TRANSPARENT);
-
-        const int outline = std::max(1, scale(1));
-
-        for (chess::Square square = 0; square < 64; ++square)
+        if (game_.isInCheck())
         {
-            const chess::Piece piece =
-                game_.position().pieceAt(square);
+            const chess::Piece king{chess::PieceType::King, game_.sideToMove()};
 
-            if (piece.isEmpty())
+            for (chess::Square square = 0; square < 64; ++square)
             {
-                continue;
-            }
-
-            const wchar_t glyph = pieceGlyph(piece.type);
-
-            if (glyph == L'\0')
-            {
-                continue;
-            }
-
-            const RECT base = squareRect(square);
-
-            auto drawAt = [&](int dx, int dy)
-            {
-                RECT rect = base;
-                OffsetRect(&rect, dx, dy);
-
-                DrawTextW(
-                    hdc,
-                    &glyph,
-                    1,
-                    &rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            };
-
-            const COLORREF outlineColour =
-                piece.color == chess::Color::White
-                    ? kOutlineColour
-                    : kBlackPieceOutline;
-
-            SetTextColor(hdc, outlineColour);
-
-            for (int dx = -outline; dx <= outline; dx += outline)
-            {
-                for (int dy = -outline; dy <= outline; dy += outline)
+                if (game_.position().pieceAt(square) != king)
                 {
-                    if (dx != 0 || dy != 0)
-                    {
-                        drawAt(dx, dy);
-                    }
+                    continue;
                 }
+
+                // Radial red glow behind the king in check.
+                const RectF rect = squareRect(square);
+                const RectF glow = inflated(rect, rect.Width * 0.08f);
+
+                Gdiplus::GraphicsPath path;
+                path.AddEllipse(glow);
+
+                Gdiplus::PathGradientBrush brush(&path);
+
+                Color colours[] = {
+                    Color(0, 158, 0, 0),
+                    Color(0, 169, 0, 0),
+                    Color(255, 231, 0, 0),
+                    Color(255, 255, 0, 0),
+                };
+                Gdiplus::REAL positions[] = {0.0f, 0.11f, 0.75f, 1.0f};
+                brush.SetInterpolationColors(colours, positions, 4);
+
+                const Gdiplus::GraphicsState state = g.Save();
+                g.IntersectClip(rect);
+                g.FillPath(&brush, &path);
+                g.Restore(state);
+                break;
             }
-
-            SetTextColor(
-                hdc,
-                piece.color == chess::Color::White
-                    ? kWhitePieceColour
-                    : kBlackPieceColour);
-
-            drawAt(0, 0);
         }
 
-        SetBkMode(hdc, oldBackgroundMode);
-        SelectObject(hdc, oldFont);
+        if (drag_.dragging)
+        {
+            const chess::Square hover = squareAt(drag_.cursor.x, drag_.cursor.y);
+
+            if (chess::isValidSquare(hover))
+            {
+                const RectF rect = squareRect(hover);
+                const float width = std::max(2.0f, rect.Width * 0.055f);
+                Gdiplus::Pen pen(kHoverOutline, width);
+                g.DrawRectangle(
+                    &pen,
+                    RectF(
+                        rect.X + width / 2.0f,
+                        rect.Y + width / 2.0f,
+                        rect.Width - width,
+                        rect.Height - width));
+            }
+        }
     }
 
-    void ChessApp::drawLegalMarkers(HDC hdc)
+    void ChessApp::drawLegalMarkers(Gdiplus::Graphics &g)
     {
-        if (!chess::isValidSquare(selectedSquare_))
+        if (!chess::isValidSquare(selectedSquare_) || !isInteractive() || promotion_)
         {
             return;
         }
 
-        if (isTerminal(game_.status()))
-        {
-            return;
-        }
-
-        bool targets[64]{};
-        bool captures[64]{};
+        std::array<bool, 64> targets{};
+        std::array<bool, 64> captures{};
 
         for (const chess::Move &move : game_.legalMoves())
         {
@@ -936,8 +1693,7 @@ namespace chess_ui
             }
         }
 
-        HGDIOBJ oldBrush = SelectObject(hdc, legalMoveBrush_);
-        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Gdiplus::SolidBrush dotBrush(kMoveHint);
 
         for (chess::Square square = 0; square < 64; ++square)
         {
@@ -946,92 +1702,775 @@ namespace chess_ui
                 continue;
             }
 
-            const RECT rect = squareRect(square);
-            const int centerX = (rect.left + rect.right) / 2;
-            const int centerY = (rect.top + rect.bottom) / 2;
+            const RectF rect = squareRect(square);
 
             if (captures[square])
             {
-                const int radius = squareSize() / 2 - scale(6);
-
-                SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                SelectObject(hdc, legalMovePen_);
-
-                Ellipse(
-                    hdc,
-                    centerX - radius,
-                    centerY - radius,
-                    centerX + radius,
-                    centerY + radius);
+                const float width = rect.Width * 0.09f;
+                Gdiplus::Pen pen(kMoveHint, width);
+                g.DrawEllipse(
+                    &pen,
+                    RectF(
+                        rect.X + width / 2.0f,
+                        rect.Y + width / 2.0f,
+                        rect.Width - width,
+                        rect.Height - width));
             }
             else
             {
-                const int radius = scale(7);
+                const float radius = rect.Width * 0.165f;
+                g.FillEllipse(
+                    &dotBrush,
+                    RectF(
+                        rect.X + rect.Width / 2.0f - radius,
+                        rect.Y + rect.Height / 2.0f - radius,
+                        radius * 2.0f,
+                        radius * 2.0f));
+            }
+        }
+    }
 
-                SelectObject(hdc, legalMoveBrush_);
-                SelectObject(hdc, GetStockObject(NULL_PEN));
+    void ChessApp::drawPieces(Gdiplus::Graphics &g)
+    {
+        const chess::Position &position = game_.position();
 
-                Ellipse(
-                    hdc,
-                    centerX - radius,
-                    centerY - radius,
-                    centerX + radius,
-                    centerY + radius);
+        for (chess::Square square = 0; square < 64; ++square)
+        {
+            const chess::Piece piece = position.pieceAt(square);
+
+            if (piece.isEmpty() || hiddenSquares_[square])
+            {
+                continue;
+            }
+
+            const Sprite *sprite = pieceSprite(piece);
+
+            if (sprite == nullptr)
+            {
+                continue;
+            }
+
+            const float alpha =
+                drag_.dragging && square == drag_.from ? 0.35f : 1.0f;
+
+            const RectF rect = squareRect(square);
+            drawSprite(g, *sprite, rect.X, rect.Y, alpha);
+        }
+
+        if (animations_.empty())
+        {
+            return;
+        }
+
+        const float t = static_cast<float>(easeOutCubic(animationProgress()));
+
+        // Captured pieces fade out underneath, restored pieces fade in, and
+        // moving pieces are drawn on top of both.
+        for (const AnimationKind pass : {AnimationKind::FadeOut, AnimationKind::FadeIn, AnimationKind::Slide})
+        {
+            for (const PieceAnimation &animation : animations_)
+            {
+                if (animation.kind != pass)
+                {
+                    continue;
+                }
+
+                const Sprite *sprite = pieceSprite(animation.piece);
+
+                if (sprite == nullptr)
+                {
+                    continue;
+                }
+
+                BoardPoint point = animation.to;
+                float alpha = 1.0f;
+
+                switch (animation.kind)
+                {
+                case AnimationKind::Slide:
+                    point.file = animation.from.file + (animation.to.file - animation.from.file) * t;
+                    point.rank = animation.from.rank + (animation.to.rank - animation.from.rank) * t;
+                    break;
+                case AnimationKind::FadeOut:
+                    alpha = 1.0f - t;
+                    break;
+                case AnimationKind::FadeIn:
+                    alpha = t;
+                    break;
+                }
+
+                const Gdiplus::PointF pixels = toPixels(point);
+                drawSprite(g, *sprite, pixels.X, pixels.Y, alpha);
+            }
+        }
+    }
+
+    void ChessApp::drawDraggedPiece(Gdiplus::Graphics &g)
+    {
+        if (!drag_.dragging)
+        {
+            return;
+        }
+
+        const Sprite *sprite = pieceSprite(game_.position().pieceAt(drag_.from));
+
+        if (sprite == nullptr)
+        {
+            return;
+        }
+
+        const float half = layout_.square / 2.0f;
+        const float x = std::clamp(
+            static_cast<float>(drag_.cursor.x),
+            layout_.board.X,
+            layout_.board.X + layout_.board.Width);
+        const float y = std::clamp(
+            static_cast<float>(drag_.cursor.y),
+            layout_.board.Y,
+            layout_.board.Y + layout_.board.Height);
+
+        drawSprite(g, *sprite, x - half, y - half);
+    }
+
+    RectF ChessApp::promotionRect() const
+    {
+        if (!promotion_)
+        {
+            return RectF();
+        }
+
+        const float size = static_cast<float>(layout_.square);
+        const int column = visualColumn(chess::fileOf(promotion_->to));
+        const int row = visualRow(chess::rankOf(promotion_->to));
+        const int topRow = row == 0 ? 0 : row - 3;
+
+        return RectF(
+            layout_.board.X + column * size,
+            layout_.board.Y + topRow * size,
+            size,
+            4.0f * size);
+    }
+
+    std::optional<int> ChessApp::promotionChoiceAt(int x, int y) const
+    {
+        if (!promotion_)
+        {
+            return std::nullopt;
+        }
+
+        const RectF rect = promotionRect();
+
+        if (!contains(rect, x, y))
+        {
+            return std::nullopt;
+        }
+
+        const int row = visualRow(chess::rankOf(promotion_->to));
+        const int offset = std::clamp(
+            static_cast<int>((y - rect.Y) / layout_.square), 0, 3);
+
+        // Choices start at the promotion square and extend towards the centre.
+        return row == 0 ? offset : 3 - offset;
+    }
+
+    void ChessApp::drawPromotionChooser(Gdiplus::Graphics &g)
+    {
+        if (!promotion_)
+        {
+            return;
+        }
+
+        Gdiplus::SolidBrush dim(Color(110, 0, 0, 0));
+        g.FillRectangle(&dim, layout_.board);
+
+        const RectF rect = promotionRect();
+        const float size = static_cast<float>(layout_.square);
+        const int row = visualRow(chess::rankOf(promotion_->to));
+
+        drawShadow(g, rect, scalef(6.0f), scalef(10.0f), scalef(3.0f));
+        fillRoundedRect(g, rect, scalef(6.0f), Color(255, 250, 250, 248));
+
+        const std::optional<int> hovered = promotionChoiceAt(mouse_.x, mouse_.y);
+        const chess::Color color = game_.sideToMove();
+
+        for (int choice = 0; choice < 4; ++choice)
+        {
+            const int offset = row == 0 ? choice : 3 - choice;
+            const RectF cell(rect.X, rect.Y + offset * size, size, size);
+
+            if (hovered && *hovered == choice)
+            {
+                Gdiplus::SolidBrush hoverBrush(Color(255, 222, 222, 216));
+                g.FillEllipse(&hoverBrush, inflated(cell, -size * 0.04f));
+            }
+
+            const Sprite *sprite = pieceSprite({kPromotionChoices[choice], color});
+
+            if (sprite != nullptr)
+            {
+                drawSprite(g, *sprite, cell.X, cell.Y);
+            }
+        }
+    }
+
+    bool ChessApp::gameOverOverlayVisible() const
+    {
+        return isTerminal(game_.status()) && !gameOverDismissed_ &&
+               animations_.empty() && !promotion_;
+    }
+
+    void ChessApp::drawGameOverOverlay(Gdiplus::Graphics &g)
+    {
+        overlayButton_ = RectF();
+
+        if (!gameOverOverlayVisible())
+        {
+            return;
+        }
+
+        Gdiplus::SolidBrush dim(Color(120, 0, 0, 0));
+        g.FillRectangle(&dim, layout_.board);
+
+        const float width = std::min(layout_.board.Width * 0.8f, scalef(300.0f));
+        const float height = scalef(206.0f);
+
+        const RectF card(
+            layout_.board.X + (layout_.board.Width - width) / 2.0f,
+            layout_.board.Y + (layout_.board.Height - height) / 2.0f,
+            width,
+            height);
+
+        drawShadow(g, card, scalef(12.0f), scalef(14.0f), scalef(5.0f));
+        fillRoundedRect(g, card, scalef(12.0f), kCard);
+
+        std::wstring title;
+        std::wstring subtitle;
+
+        switch (game_.status())
+        {
+        case chess::GameStatus::Checkmate:
+            title = game_.result() == chess::GameResult::WhiteWin ? L"White wins" : L"Black wins";
+            subtitle = L"by checkmate";
+            break;
+
+        case chess::GameStatus::Stalemate:
+            title = L"Draw";
+            subtitle = L"by stalemate";
+            break;
+
+        default:
+            title = L"Draw";
+
+            switch (game_.drawReason())
+            {
+            case chess::DrawReason::FiftyMove:
+                subtitle = L"by the fifty-move rule";
+                break;
+            case chess::DrawReason::ThreefoldRepetition:
+                subtitle = L"by threefold repetition";
+                break;
+            case chess::DrawReason::InsufficientMaterial:
+                subtitle = L"by insufficient material";
+                break;
+            default:
+                subtitle = L"by agreement";
+                break;
+            }
+            break;
+        }
+
+        const float pad = scalef(20.0f);
+        float y = card.Y + pad;
+
+        drawText(g, title, overlayTitleFont_.get(), kTextPrimary,
+                 RectF(card.X, y, card.Width, scalef(40.0f)),
+                 Gdiplus::StringAlignmentCenter);
+        y += scalef(40.0f);
+
+        drawText(g, subtitle, bodyFont_.get(), kTextSecondary,
+                 RectF(card.X, y, card.Width, scalef(22.0f)),
+                 Gdiplus::StringAlignmentCenter);
+        y += scalef(22.0f) + scalef(18.0f);
+
+        overlayButton_ = RectF(card.X + pad, y, card.Width - 2.0f * pad, scalef(44.0f));
+
+        Button button;
+        button.id = ButtonId::NewGame;
+        button.rect = overlayButton_;
+        button.primary = true;
+
+        // Reuse the regular button renderer with the overlay hover state.
+        const std::optional<ButtonId> savedHover = hoveredButton_;
+        const std::optional<ButtonId> savedPressed = pressedButton_;
+        hoveredButton_ = overlayButtonHovered_ ? std::optional<ButtonId>(ButtonId::NewGame) : std::nullopt;
+        pressedButton_.reset();
+        drawButton(g, button);
+        hoveredButton_ = savedHover;
+        pressedButton_ = savedPressed;
+
+        y += scalef(44.0f) + scalef(12.0f);
+
+        drawText(g, L"Click outside to review the board", smallFont_.get(), kTextMuted,
+                 RectF(card.X, y, card.Width, scalef(20.0f)),
+                 Gdiplus::StringAlignmentCenter);
+    }
+
+    void ChessApp::drawPlayerBar(
+        Gdiplus::Graphics &g,
+        const RectF &rect,
+        chess::Color color)
+    {
+        const chess::Position &position = game_.position();
+
+        // Count material on the board for both sides.
+        std::array<std::array<int, 7>, 2> counts{};
+        int material[2] = {0, 0};
+
+        for (chess::Square square = 0; square < 64; ++square)
+        {
+            const chess::Piece piece = position.pieceAt(square);
+
+            if (piece.isEmpty())
+            {
+                continue;
+            }
+
+            const int side = piece.color == chess::Color::White ? 0 : 1;
+            counts[side][static_cast<int>(piece.type)]++;
+            material[side] += pieceValue(piece.type);
+        }
+
+        const int self = color == chess::Color::White ? 0 : 1;
+        const int other = 1 - self;
+        const chess::Color opponent = chess::opposite(color);
+
+        // Avatar: the side's king on a rounded tile.
+        const float avatarSize = rect.Height;
+        const RectF avatar(rect.X, rect.Y, avatarSize, avatarSize);
+        fillRoundedRect(g, avatar, scalef(6.0f), kAvatar);
+
+        if (const Sprite *king = pieceSprite({chess::PieceType::King, color}))
+        {
+            if (king->bitmap)
+            {
+                g.DrawImage(king->bitmap.get(), inflated(avatar, -avatarSize * 0.1f));
             }
         }
 
-        SelectObject(hdc, oldPen);
-        SelectObject(hdc, oldBrush);
-    }
+        const float textX = avatar.X + avatarSize + scalef(10.0f);
+        const float textWidth = rect.X + rect.Width - textX;
 
-    void ChessApp::drawCoordinates(HDC hdc)
-    {
-        HGDIOBJ oldFont = SelectObject(hdc, smallFont_);
-        const int oldBackgroundMode = SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(90, 90, 90));
+        drawText(g, sideName(color), bodyBoldFont_.get(), kTextPrimary,
+                 RectF(textX, rect.Y - scalef(1.0f), textWidth, rect.Height * 0.5f),
+                 Gdiplus::StringAlignmentNear);
 
-        for (int index = 0; index < 8; ++index)
+        // Pieces this side has captured, grouped by type, slightly overlapped.
+        const float iconSize = static_cast<float>(cachedSmallSize_);
+        float x = textX - scalef(2.0f);
+        const float iconY = rect.Y + rect.Height - iconSize;
+
+        for (const chess::PieceType type : {chess::PieceType::Pawn,
+                                            chess::PieceType::Knight,
+                                            chess::PieceType::Bishop,
+                                            chess::PieceType::Rook,
+                                            chess::PieceType::Queen})
         {
-            const wchar_t file = static_cast<wchar_t>(
-                flipped_ ? L'h' - index : L'a' + index);
-            const wchar_t rank = static_cast<wchar_t>(
-                flipped_ ? L'1' + index : L'8' - index);
+            const int missing = std::max(
+                0,
+                startingCount(type) - counts[other][static_cast<int>(type)]);
 
-            RECT rankRect{
-                scale(2),
-                boardY() + index * squareSize(),
-                boardX() - scale(4),
-                boardY() + (index + 1) * squareSize()};
+            if (missing == 0)
+            {
+                continue;
+            }
 
-            DrawTextW(
-                hdc,
-                &rank,
-                1,
-                &rankRect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            const Sprite *sprite = smallPieceSprite({type, opponent});
 
-            RECT fileRect{
-                boardX() + index * squareSize(),
-                boardY() + boardPixels() + scale(2),
-                boardX() + (index + 1) * squareSize(),
-                boardY() + boardPixels() + scale(20)};
+            for (int i = 0; i < missing && sprite != nullptr; ++i)
+            {
+                drawSprite(g, *sprite, x, iconY);
+                x += iconSize * 0.5f;
+            }
 
-            DrawTextW(
-                hdc,
-                &file,
-                1,
-                &fileRect,
-                DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            x += iconSize * 0.55f;
         }
 
-        SetBkMode(hdc, oldBackgroundMode);
-        SelectObject(hdc, oldFont);
+        const int advantage = material[self] - material[other];
+
+        if (advantage > 0)
+        {
+            drawText(g, L"+" + std::to_wstring(advantage), smallFont_.get(), kTextSecondary,
+                     RectF(x + scalef(2.0f), iconY, scalef(40.0f), iconSize),
+                     Gdiplus::StringAlignmentNear);
+        }
+
+        // "To move" pill on the right.
+        if (!isTerminal(game_.status()) && game_.sideToMove() == color)
+        {
+            const float pillWidth = scalef(70.0f);
+            const float pillHeight = scalef(24.0f);
+            const RectF pill(
+                rect.X + rect.Width - pillWidth,
+                rect.Y + (rect.Height - pillHeight) / 2.0f,
+                pillWidth,
+                pillHeight);
+
+            fillRoundedRect(g, pill, pillHeight / 2.0f,
+                            color == chess::Color::White ? Color(255, 236, 236, 232) : Color(255, 22, 21, 19));
+
+            drawText(g, L"To move", smallFont_.get(),
+                     color == chess::Color::White ? Color(255, 40, 40, 38) : kTextPrimary,
+                     pill, Gdiplus::StringAlignmentCenter);
+        }
     }
 
-    void ChessApp::onLeftButtonDown(int x, int y)
+    void ChessApp::drawPanel(Gdiplus::Graphics &g)
     {
-        if (isTerminal(game_.status()))
+        drawStatusCard(g);
+        drawMovesCard(g);
+
+        for (const ButtonId id : {ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
         {
+            drawButton(g, buttons_[static_cast<int>(id)]);
+        }
+
+        drawFenCard(g);
+    }
+
+    void ChessApp::drawStatusCard(Gdiplus::Graphics &g)
+    {
+        const RectF &card = layout_.statusCard;
+        fillRoundedRect(g, card, scalef(10.0f), kCard);
+
+        const chess::GameStatus status = game_.status();
+
+        chess::Color iconColour = game_.sideToMove();
+
+        if (status == chess::GameStatus::Checkmate)
+        {
+            iconColour = game_.result() == chess::GameResult::WhiteWin
+                             ? chess::Color::White
+                             : chess::Color::Black;
+        }
+
+        const float pad = scalef(14.0f);
+        const float iconSize = card.Height - 2.0f * pad;
+        const RectF icon(card.X + pad, card.Y + pad, iconSize, iconSize);
+
+        fillRoundedRect(g, icon, scalef(8.0f), kAvatar);
+
+        if (const Sprite *king = pieceSprite({chess::PieceType::King, iconColour}))
+        {
+            if (king->bitmap)
+            {
+                g.DrawImage(king->bitmap.get(), inflated(icon, -iconSize * 0.1f));
+            }
+        }
+
+        const float textX = icon.X + iconSize + scalef(14.0f);
+        const float textWidth = card.X + card.Width - textX - pad;
+
+        drawText(g, statusTitle(), titleFont_.get(), kTextPrimary,
+                 RectF(textX, card.Y + pad - scalef(2.0f), textWidth, iconSize * 0.55f),
+                 Gdiplus::StringAlignmentNear);
+
+        const Color subtitleColour =
+            status == chess::GameStatus::Check ? kDanger : kTextSecondary;
+
+        drawText(g, statusSubtitle(), bodyFont_.get(), subtitleColour,
+                 RectF(textX, card.Y + pad + iconSize * 0.5f, textWidth, iconSize * 0.5f),
+                 Gdiplus::StringAlignmentNear);
+    }
+
+    void ChessApp::drawMovesCard(Gdiplus::Graphics &g)
+    {
+        const RectF &card = layout_.movesCard;
+        fillRoundedRect(g, card, scalef(10.0f), kCard);
+
+        const float pad = scalef(14.0f);
+        const float headerHeight = scalef(kMovesHeaderHeight);
+
+        drawText(g, L"Moves", bodyBoldFont_.get(), kTextPrimary,
+                 RectF(card.X + pad, card.Y, card.Width - 2.0f * pad, headerHeight),
+                 Gdiplus::StringAlignmentNear);
+
+        const std::vector<MoveRow> rows = moveRows();
+        const int plies = static_cast<int>(game_.history().size());
+
+        if (plies > 0)
+        {
+            const int fullMoves = (plies + 1) / 2;
+            drawText(g, std::to_wstring(fullMoves) + (fullMoves == 1 ? L" move" : L" moves"),
+                     smallFont_.get(), kTextMuted,
+                     RectF(card.X + pad, card.Y, card.Width - 2.0f * pad, headerHeight),
+                     Gdiplus::StringAlignmentFar);
+        }
+
+        Gdiplus::SolidBrush divider(kDivider);
+        g.FillRectangle(&divider, RectF(card.X, card.Y + headerHeight - 1.0f, card.Width, 1.0f));
+
+        const RectF &area = layout_.movesArea;
+
+        if (rows.empty())
+        {
+            drawText(g, L"No moves yet", bodyFont_.get(), kTextMuted, area,
+                     Gdiplus::StringAlignmentCenter);
+            return;
+        }
+
+        const Gdiplus::GraphicsState state = g.Save();
+        g.IntersectClip(area);
+
+        const float rowHeight = scalef(kMoveRowHeight);
+        const float numberWidth = scalef(46.0f);
+        const float columnWidth = (area.Width - 2.0f * pad - numberWidth) / 2.0f;
+        const int lastIndex = plies - 1;
+
+        Gdiplus::SolidBrush altBrush(kCardAlt);
+
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            const float y = area.Y + static_cast<float>(i) * rowHeight - moveScroll_;
+
+            if (y + rowHeight < area.Y || y > area.Y + area.Height)
+            {
+                continue;
+            }
+
+            const MoveRow &row = rows[i];
+
+            if (i % 2 == 1)
+            {
+                g.FillRectangle(&altBrush, RectF(area.X, y, area.Width, rowHeight));
+            }
+
+            drawText(g, std::to_wstring(row.number) + L".", bodyFont_.get(), kTextMuted,
+                     RectF(area.X + pad, y, numberWidth, rowHeight),
+                     Gdiplus::StringAlignmentNear);
+
+            auto drawCell = [&](const std::wstring &text, int index, float x)
+            {
+                if (text.empty())
+                {
+                    return;
+                }
+
+                const bool current = index == lastIndex;
+                const Gdiplus::Font *font = current ? bodyBoldFont_.get() : bodyFont_.get();
+
+                if (current)
+                {
+                    Gdiplus::RectF bounds;
+                    g.MeasureString(text.c_str(), static_cast<INT>(text.size()), font,
+                                    Gdiplus::PointF(0.0f, 0.0f), &bounds);
+
+                    const RectF pill(
+                        x - scalef(6.0f),
+                        y + scalef(4.0f),
+                        std::min(bounds.Width + scalef(10.0f), columnWidth),
+                        rowHeight - scalef(8.0f));
+
+                    fillRoundedRect(g, pill, scalef(4.0f), kSelectionPill);
+                }
+
+                drawText(g, text, font, current ? kTextPrimary : Color(255, 222, 221, 218),
+                         RectF(x, y, columnWidth, rowHeight),
+                         Gdiplus::StringAlignmentNear);
+            };
+
+            const float whiteX = area.X + pad + numberWidth;
+            drawCell(row.white, row.whiteIndex, whiteX);
+            drawCell(row.black, row.blackIndex, whiteX + columnWidth);
+        }
+
+        // Thin scroll indicator when the list overflows.
+        const float content = static_cast<float>(rows.size()) * rowHeight;
+
+        if (content > area.Height + 0.5f)
+        {
+            const float thumbHeight = std::max(scalef(24.0f), area.Height * area.Height / content);
+            const float maxScroll = content - area.Height;
+            const float thumbY = area.Y + (area.Height - thumbHeight) * (moveScroll_ / maxScroll);
+
+            fillRoundedRect(g,
+                            RectF(area.X + area.Width - scalef(7.0f), thumbY, scalef(4.0f), thumbHeight),
+                            scalef(2.0f), Color(70, 255, 255, 255));
+        }
+
+        g.Restore(state);
+    }
+
+    void ChessApp::drawFenCard(Gdiplus::Graphics &g)
+    {
+        const RectF &card = layout_.fenCard;
+        fillRoundedRect(g, card, scalef(10.0f), kCard);
+
+        const float pad = scalef(14.0f);
+
+        drawText(g, L"Position (FEN)", bodyBoldFont_.get(), kTextPrimary,
+                 RectF(card.X + pad, card.Y + pad - scalef(2.0f), card.Width - 2.0f * pad, scalef(22.0f)),
+                 Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear);
+
+        drawText(g, L"Enter to load", smallFont_.get(), kTextMuted,
+                 RectF(card.X + pad, card.Y + pad - scalef(1.0f), card.Width - 2.0f * pad, scalef(22.0f)),
+                 Gdiplus::StringAlignmentFar, Gdiplus::StringAlignmentNear);
+
+        const bool focused = fenEdit_ != nullptr && GetFocus() == fenEdit_;
+
+        fillRoundedRect(g, layout_.fenBox, scalef(6.0f), kInput);
+        strokeRoundedRect(g, inflated(layout_.fenBox, -0.5f), scalef(6.0f),
+                          focused ? kPrimary : kInputBorder,
+                          focused ? scalef(1.5f) : 1.0f);
+
+        drawButton(g, buttons_[static_cast<int>(ButtonId::CopyFen)]);
+        drawButton(g, buttons_[static_cast<int>(ButtonId::LoadFen)]);
+    }
+
+    void ChessApp::drawButton(Gdiplus::Graphics &g, const Button &button)
+    {
+        const bool enabled = isButtonEnabled(button.id);
+        const bool hovered = enabled && hoveredButton_ && *hoveredButton_ == button.id;
+        const bool pressed = hovered && pressedButton_ && *pressedButton_ == button.id;
+
+        const float radius = scalef(8.0f);
+        const float depth = scalef(3.0f);
+
+        RectF face(button.rect.X, button.rect.Y, button.rect.Width, button.rect.Height - depth);
+        const RectF shadow(button.rect.X, button.rect.Y + depth, button.rect.Width, button.rect.Height - depth);
+
+        const Color base = button.primary ? kPrimary : kButton;
+        const Color hover = button.primary ? kPrimaryHover : kButtonHover;
+        const Color edge = button.primary ? kPrimaryShadow : kButtonShadow;
+
+        if (pressed)
+        {
+            face.Y += depth * 0.67f;
+        }
+
+        fillRoundedRect(g, shadow, radius, edge);
+        fillRoundedRect(g, face, radius, hovered ? hover : base);
+
+        std::wstring label;
+
+        switch (button.id)
+        {
+        case ButtonId::NewGame:
+            label = L"New game";
+            break;
+        case ButtonId::Undo:
+            label = L"Undo";
+            break;
+        case ButtonId::Flip:
+            label = L"Flip board";
+            break;
+        case ButtonId::Theme:
+            label = std::wstring(L"Board: ") + kThemes[themeIndex_ % kThemeCount].name;
+            break;
+        case ButtonId::CopyFen:
+            label = showCopied_ ? L"Copied!" : L"Copy";
+            break;
+        case ButtonId::LoadFen:
+            label = L"Load";
+            break;
+        default:
+            break;
+        }
+
+        drawText(g, label, buttonFont_.get(),
+                 enabled ? kTextPrimary : Color(90, 255, 255, 255),
+                 face, Gdiplus::StringAlignmentCenter);
+    }
+
+    // --------------------------------------------------------------------
+    // Input
+    // --------------------------------------------------------------------
+
+    std::optional<ChessApp::ButtonId> ChessApp::buttonAt(int x, int y) const
+    {
+        for (const Button &button : buttons_)
+        {
+            if (contains(button.rect, x, y))
+            {
+                return button.id;
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    bool ChessApp::isButtonEnabled(ButtonId id) const
+    {
+        if (id == ButtonId::Undo)
+        {
+            return game_.canUndo();
+        }
+
+        return true;
+    }
+
+    void ChessApp::activateButton(ButtonId id)
+    {
+        switch (id)
+        {
+        case ButtonId::NewGame:
+            newGame();
+            break;
+        case ButtonId::Undo:
+            undoMove();
+            break;
+        case ButtonId::Flip:
+            flipBoard();
+            break;
+        case ButtonId::Theme:
+            cycleTheme();
+            break;
+        case ButtonId::CopyFen:
+            copyFen();
+            break;
+        case ButtonId::LoadFen:
+            loadFenFromEdit();
+            break;
+        default:
+            break;
+        }
+    }
+
+    void ChessApp::onMouseDown(int x, int y)
+    {
+        mouse_ = POINT{x, y};
+
+        if (const std::optional<ButtonId> button = buttonAt(x, y))
+        {
+            if (isButtonEnabled(*button))
+            {
+                pressedButton_ = button;
+                hoveredButton_ = button;
+                SetCapture(window_);
+                invalidatePanel();
+            }
+
+            return;
+        }
+
+        if (gameOverOverlayVisible())
+        {
+            if (contains(overlayButton_, x, y))
+            {
+                newGame();
+            }
+            else if (contains(layout_.board, x, y))
+            {
+                gameOverDismissed_ = true;
+                overlayButtonHovered_ = false;
+                invalidateBoard();
+            }
+
+            return;
+        }
+
+        if (promotion_)
+        {
+            handlePromotionClick(x, y);
             return;
         }
 
@@ -1039,204 +2478,429 @@ namespace chess_ui
 
         if (!chess::isValidSquare(square))
         {
-            selectedSquare_ = chess::NoSquare;
-            InvalidateRect(window_, nullptr, FALSE);
-            return;
-        }
-
-        handleSquareClick(square);
-    }
-
-    void ChessApp::handleSquareClick(chess::Square square)
-    {
-        const chess::Piece clicked =
-            game_.position().pieceAt(square);
-
-        if (chess::isValidSquare(selectedSquare_))
-        {
-            if (square == selectedSquare_)
+            if (chess::isValidSquare(selectedSquare_))
             {
                 selectedSquare_ = chess::NoSquare;
-                InvalidateRect(window_, nullptr, FALSE);
-                return;
+                invalidateBoard();
             }
 
-            std::vector<chess::Move> candidates;
-
-            for (const chess::Move &move : game_.legalMoves())
-            {
-                if (move.from == selectedSquare_ && move.to == square)
-                {
-                    candidates.push_back(move);
-                }
-            }
-
-            if (!candidates.empty())
-            {
-                if (candidates.size() == 1)
-                {
-                    playMove(candidates.front());
-                    return;
-                }
-
-                const int choice = choosePromotionPiece();
-
-                if (choice == 0)
-                {
-                    return;
-                }
-
-                chess::PieceType promotion = chess::PieceType::Queen;
-
-                switch (choice)
-                {
-                case 2:
-                    promotion = chess::PieceType::Rook;
-                    break;
-                case 3:
-                    promotion = chess::PieceType::Bishop;
-                    break;
-                case 4:
-                    promotion = chess::PieceType::Knight;
-                    break;
-                default:
-                    promotion = chess::PieceType::Queen;
-                    break;
-                }
-
-                for (const chess::Move &move : candidates)
-                {
-                    if (move.promotion == promotion)
-                    {
-                        playMove(move);
-                        return;
-                    }
-                }
-
-                return;
-            }
-
-            if (!clicked.isEmpty() &&
-                clicked.color == game_.sideToMove())
-            {
-                selectedSquare_ = square;
-                InvalidateRect(window_, nullptr, FALSE);
-                return;
-            }
-
-            selectedSquare_ = chess::NoSquare;
-            InvalidateRect(window_, nullptr, FALSE);
             return;
         }
 
-        if (!clicked.isEmpty() &&
-            clicked.color == game_.sideToMove())
+        if (!isInteractive())
         {
+            return;
+        }
+
+        finishAnimation();
+
+        if (chess::isValidSquare(selectedSquare_) &&
+            square != selectedSquare_ &&
+            tryMove(selectedSquare_, square, std::nullopt))
+        {
+            return;
+        }
+
+        if (isOwnPiece(square))
+        {
+            drag_ = DragState{};
+            drag_.pressed = true;
+            drag_.wasSelected = selectedSquare_ == square;
+            drag_.from = square;
+            drag_.press = POINT{x, y};
+            drag_.cursor = POINT{x, y};
+
             selectedSquare_ = square;
-            InvalidateRect(window_, nullptr, FALSE);
+            SetCapture(window_);
+            invalidateBoard();
+            return;
         }
+
+        selectedSquare_ = chess::NoSquare;
+        invalidateBoard();
     }
 
-    int ChessApp::choosePromotionPiece()
+    void ChessApp::onMouseMove(int x, int y)
     {
-        HMENU menu = CreatePopupMenu();
+        mouse_ = POINT{x, y};
 
-        if (menu == nullptr)
+        if (drag_.pressed)
         {
-            return 0;
+            drag_.cursor = POINT{x, y};
+
+            const int threshold = scale(4);
+
+            if (!drag_.dragging &&
+                (std::abs(x - drag_.press.x) > threshold ||
+                 std::abs(y - drag_.press.y) > threshold))
+            {
+                drag_.dragging = true;
+            }
+
+            if (drag_.dragging)
+            {
+                invalidateBoard();
+            }
+
+            return;
         }
 
-        AppendMenuW(menu, MF_STRING, 1, L"Queen");
-        AppendMenuW(menu, MF_STRING, 2, L"Rook");
-        AppendMenuW(menu, MF_STRING, 3, L"Bishop");
-        AppendMenuW(menu, MF_STRING, 4, L"Knight");
+        const std::optional<ButtonId> hovered = buttonAt(x, y);
 
-        POINT cursor{};
-        GetCursorPos(&cursor);
+        if (hovered != hoveredButton_)
+        {
+            hoveredButton_ = hovered;
+            invalidatePanel();
+        }
 
-        SetForegroundWindow(window_);
+        const bool overlayHovered = gameOverOverlayVisible() && contains(overlayButton_, x, y);
 
-        const int command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY |
-                TPM_LEFTALIGN | TPM_TOPALIGN,
-            cursor.x,
-            cursor.y,
-            0,
-            window_,
-            nullptr);
+        if (overlayHovered != overlayButtonHovered_)
+        {
+            overlayButtonHovered_ = overlayHovered;
+            invalidateBoard();
+        }
 
-        DestroyMenu(menu);
-        PostMessageW(window_, WM_NULL, 0, 0);
-
-        return command;
+        if (promotion_)
+        {
+            invalidateBoard();
+        }
     }
 
-    void ChessApp::playMove(const chess::Move &move)
+    void ChessApp::onMouseUp(int x, int y)
     {
+        mouse_ = POINT{x, y};
+
+        if (pressedButton_)
+        {
+            const ButtonId id = *pressedButton_;
+            pressedButton_.reset();
+            ReleaseCapture();
+
+            const std::optional<ButtonId> released = buttonAt(x, y);
+
+            if (released && *released == id && isButtonEnabled(id))
+            {
+                activateButton(id);
+            }
+
+            hoveredButton_ = released;
+            invalidatePanel();
+            return;
+        }
+
+        if (!drag_.pressed)
+        {
+            return;
+        }
+
+        const DragState drag = drag_;
+        drag_ = DragState{};
+        ReleaseCapture();
+
+        if (drag.dragging)
+        {
+            const float half = layout_.square / 2.0f;
+            const float cx = std::clamp(static_cast<float>(x), layout_.board.X,
+                                        layout_.board.X + layout_.board.Width);
+            const float cy = std::clamp(static_cast<float>(y), layout_.board.Y,
+                                        layout_.board.Y + layout_.board.Height);
+            const BoardPoint dropPoint = toBoardPoint(cx - half, cy - half);
+
+            const chess::Square target = squareAt(x, y);
+
+            if (chess::isValidSquare(target) &&
+                target != drag.from &&
+                tryMove(drag.from, target, dropPoint))
+            {
+                return;
+            }
+
+            // Illegal drop: glide back to where the piece came from.
+            startSnapBack(drag.from, dropPoint);
+            return;
+        }
+
+        // A plain click on an already selected piece toggles the selection.
+        if (drag.wasSelected)
+        {
+            selectedSquare_ = chess::NoSquare;
+        }
+
+        invalidateBoard();
+    }
+
+    void ChessApp::onMouseWheel(int x, int y, int delta)
+    {
+        if (!contains(layout_.movesCard, x, y))
+        {
+            return;
+        }
+
+        const float rowHeight = scalef(kMoveRowHeight);
+        const float content = static_cast<float>(moveRows().size()) * rowHeight;
+        const float maxScroll = std::max(0.0f, content - layout_.movesArea.Height);
+
+        moveScroll_ = std::clamp(
+            moveScroll_ - static_cast<float>(delta) / WHEEL_DELTA * rowHeight * 2.0f,
+            0.0f,
+            maxScroll);
+
+        invalidatePanel();
+    }
+
+    bool ChessApp::onSetCursor()
+    {
+        POINT point{};
+        GetCursorPos(&point);
+        ScreenToClient(window_, &point);
+
+        const int x = point.x;
+        const int y = point.y;
+
+        LPCWSTR cursor = nullptr;
+
+        if (drag_.dragging || pressedButton_)
+        {
+            cursor = IDC_HAND;
+        }
+        else if (const std::optional<ButtonId> button = buttonAt(x, y))
+        {
+            cursor = isButtonEnabled(*button) ? IDC_HAND : nullptr;
+        }
+        else if (contains(layout_.fenBox, x, y))
+        {
+            cursor = IDC_IBEAM;
+        }
+        else if (gameOverOverlayVisible())
+        {
+            cursor = contains(overlayButton_, x, y) ? IDC_HAND : nullptr;
+        }
+        else if (promotion_)
+        {
+            cursor = promotionChoiceAt(x, y) ? IDC_HAND : nullptr;
+        }
+        else if (isInteractive())
+        {
+            const chess::Square square = squareAt(x, y);
+
+            if (chess::isValidSquare(square) &&
+                (isOwnPiece(square) ||
+                 (chess::isValidSquare(selectedSquare_) &&
+                  !movesBetween(selectedSquare_, square).empty())))
+            {
+                cursor = IDC_HAND;
+            }
+        }
+
+        if (cursor == nullptr)
+        {
+            return false;
+        }
+
+        SetCursor(LoadCursorW(nullptr, cursor));
+        return true;
+    }
+
+    void ChessApp::onKeyDown(WPARAM key)
+    {
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+        if (control && key == 'Z')
+        {
+            undoMove();
+        }
+        else if (control && key == 'N')
+        {
+            newGame();
+        }
+        else if (!control && key == 'F')
+        {
+            flipBoard();
+        }
+        else if (key == VK_ESCAPE)
+        {
+            if (gameOverOverlayVisible())
+            {
+                gameOverDismissed_ = true;
+                invalidateBoard();
+            }
+            else
+            {
+                cancelInteraction();
+            }
+        }
+    }
+
+    void ChessApp::cancelInteraction()
+    {
+        if (drag_.pressed)
+        {
+            drag_ = DragState{};
+            ReleaseCapture();
+        }
+
+        promotion_.reset();
+        selectedSquare_ = chess::NoSquare;
+        invalidateBoard();
+    }
+
+    bool ChessApp::handlePromotionClick(int x, int y)
+    {
+        if (!promotion_)
+        {
+            return false;
+        }
+
+        const std::optional<int> choice = promotionChoiceAt(x, y);
+        const PendingPromotion pending = *promotion_;
+        promotion_.reset();
+
+        if (choice)
+        {
+            const chess::PieceType type = kPromotionChoices[*choice];
+
+            for (const chess::Move &move : movesBetween(pending.from, pending.to))
+            {
+                if (move.promotion == type)
+                {
+                    playMove(move, pending.dropPoint);
+                    return true;
+                }
+            }
+        }
+
+        selectedSquare_ = chess::NoSquare;
+        invalidateBoard();
+        return true;
+    }
+
+    // --------------------------------------------------------------------
+    // Game actions
+    // --------------------------------------------------------------------
+
+    bool ChessApp::isInteractive() const
+    {
+        return !isTerminal(game_.status());
+    }
+
+    bool ChessApp::isOwnPiece(chess::Square square) const
+    {
+        if (!chess::isValidSquare(square))
+        {
+            return false;
+        }
+
+        const chess::Piece piece = game_.position().pieceAt(square);
+        return !piece.isEmpty() && piece.color == game_.sideToMove();
+    }
+
+    std::vector<chess::Move> ChessApp::movesBetween(
+        chess::Square from,
+        chess::Square to) const
+    {
+        std::vector<chess::Move> moves;
+
+        for (const chess::Move &move : game_.legalMoves())
+        {
+            if (move.from == from && move.to == to)
+            {
+                moves.push_back(move);
+            }
+        }
+
+        return moves;
+    }
+
+    bool ChessApp::tryMove(
+        chess::Square from,
+        chess::Square to,
+        std::optional<BoardPoint> dropPoint)
+    {
+        const std::vector<chess::Move> candidates = movesBetween(from, to);
+
+        if (candidates.empty())
+        {
+            return false;
+        }
+
+        if (candidates.size() == 1)
+        {
+            playMove(candidates.front(), dropPoint);
+            return true;
+        }
+
+        // Several moves between the same squares means a promotion.
+        promotion_ = PendingPromotion{from, to, dropPoint};
+        selectedSquare_ = from;
+        invalidateBoard();
+        return true;
+    }
+
+    void ChessApp::playMove(
+        const chess::Move &move,
+        std::optional<BoardPoint> dropPoint)
+    {
+        const chess::Position before = game_.position();
+
         if (!game_.makeMove(move))
         {
             return;
         }
 
         selectedSquare_ = chess::NoSquare;
-        refresh();
-        announceGameOver();
-    }
+        promotion_.reset();
 
-    void ChessApp::onCommand(int id)
-    {
-        switch (id)
-        {
-        case ID_NEW_GAME:
-            newGame();
-            break;
+        startTransition(
+            before,
+            game_.position(),
+            dropPoint ? kDropDurationMs : kMoveDurationMs,
+            move.from,
+            dropPoint);
 
-        case ID_UNDO:
-            undoMove();
-            break;
-
-        case ID_FLIP:
-            flipBoard();
-            break;
-
-        case ID_COPY_FEN:
-            copyFen();
-            break;
-
-        case ID_LOAD_FEN:
-            loadFenFromEdit();
-            break;
-
-        default:
-            break;
-        }
+        onGameChanged();
     }
 
     void ChessApp::newGame()
     {
+        const chess::Position before = game_.position();
+
+        cancelInteraction();
         game_.reset();
-        selectedSquare_ = chess::NoSquare;
-        announcedGameOver_ = false;
-        refresh();
+        gameOverDismissed_ = false;
+
+        startTransition(before, game_.position(), kResetDurationMs);
+        onGameChanged();
     }
 
     void ChessApp::undoMove()
     {
+        const chess::Position before = game_.position();
+
         if (!game_.undo())
         {
             return;
         }
 
-        selectedSquare_ = chess::NoSquare;
-        announcedGameOver_ = false;
-        refresh();
+        cancelInteraction();
+        gameOverDismissed_ = false;
+
+        startTransition(before, game_.position(), kMoveDurationMs);
+        onGameChanged();
     }
 
     void ChessApp::flipBoard()
     {
+        cancelInteraction();
         flipped_ = !flipped_;
-        selectedSquare_ = chess::NoSquare;
+        boardCacheValid_ = false;
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+
+    void ChessApp::cycleTheme()
+    {
+        themeIndex_ = (themeIndex_ + 1) % kThemeCount;
+        boardCacheValid_ = false;
         InvalidateRect(window_, nullptr, FALSE);
     }
 
@@ -1250,8 +2914,7 @@ namespace chess_ui
         EmptyClipboard();
 
         const std::wstring text = toWide(game_.getFEN());
-        const SIZE_T bytes =
-            (text.size() + 1) * sizeof(wchar_t);
+        const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
 
         HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
 
@@ -1276,6 +2939,10 @@ namespace chess_ui
         }
 
         CloseClipboard();
+
+        showCopied_ = true;
+        SetTimer(window_, kCopiedTimer, 1200, nullptr);
+        invalidatePanel();
     }
 
     void ChessApp::loadFenFromEdit()
@@ -1287,14 +2954,9 @@ namespace chess_ui
 
         const int length = GetWindowTextLengthW(fenEdit_);
 
-        std::wstring text(
-            static_cast<std::size_t>(length) + 1,
-            L'\0');
+        std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
 
-        const int copied = GetWindowTextW(
-            fenEdit_,
-            text.data(),
-            length + 1);
+        const int copied = GetWindowTextW(fenEdit_, text.data(), length + 1);
 
         text.resize(static_cast<std::size_t>(std::max(0, copied)));
 
@@ -1303,12 +2965,11 @@ namespace chess_ui
             return;
         }
 
+        const chess::Position before = game_.position();
+
         try
         {
             game_.loadFEN(toUtf8(text));
-            selectedSquare_ = chess::NoSquare;
-            announcedGameOver_ = false;
-            refresh();
         }
         catch (const std::exception &error)
         {
@@ -1317,21 +2978,27 @@ namespace chess_ui
                 toWide(error.what()).c_str(),
                 L"Invalid FEN",
                 MB_OK | MB_ICONERROR);
+            return;
         }
+
+        cancelInteraction();
+        gameOverDismissed_ = false;
+        SetFocus(window_);
+
+        startTransition(before, game_.position(), kResetDurationMs);
+        onGameChanged();
     }
 
-    void ChessApp::refresh()
+    void ChessApp::onGameChanged()
     {
-        updateStatusText();
-        updateMoveList();
-        updateFenText();
-
-        if (undoButton_ != nullptr)
+        if (fenEdit_ != nullptr && GetFocus() != fenEdit_)
         {
-            EnableWindow(
-                undoButton_,
-                game_.canUndo() ? TRUE : FALSE);
+            const std::wstring fen = toWide(game_.getFEN());
+            SetWindowTextW(fenEdit_, fen.c_str());
         }
+
+        scrollMovesToEnd();
+        overlayButtonHovered_ = false;
 
         if (window_ != nullptr)
         {
@@ -1339,168 +3006,329 @@ namespace chess_ui
         }
     }
 
-    std::wstring ChessApp::statusText() const
-    {
-        const chess::GameStatus status = game_.status();
-        const std::wstring side = sideName(game_.sideToMove());
+    // --------------------------------------------------------------------
+    // Animation
+    // --------------------------------------------------------------------
 
-        switch (status)
+    void ChessApp::startTransition(
+        const chess::Position &before,
+        const chess::Position &after,
+        double durationMs,
+        std::optional<chess::Square> dropSquare,
+        std::optional<BoardPoint> dropPoint)
+    {
+        animations_.clear();
+        hiddenSquares_.fill(false);
+
+        struct Change
+        {
+            chess::Square square;
+            chess::Piece piece;
+            bool matched;
+        };
+
+        std::vector<Change> removed;
+        std::vector<Change> added;
+
+        for (chess::Square square = 0; square < 64; ++square)
+        {
+            const chess::Piece was = before.pieceAt(square);
+            const chess::Piece now = after.pieceAt(square);
+
+            if (was == now)
+            {
+                continue;
+            }
+
+            if (!was.isEmpty())
+            {
+                removed.push_back({square, was, false});
+            }
+
+            if (!now.isEmpty())
+            {
+                added.push_back({square, now, false});
+            }
+        }
+
+        auto distance = [](chess::Square a, chess::Square b)
+        {
+            const int files = chess::fileOf(a) - chess::fileOf(b);
+            const int ranks = chess::rankOf(a) - chess::rankOf(b);
+            return files * files + ranks * ranks;
+        };
+
+        // Pair each piece that appeared with the nearest piece of the same
+        // colour that disappeared: first by identical type, then allowing a
+        // type change (promotion, or undoing one).
+        auto pair = [&](bool sameType)
+        {
+            for (Change &arrival : added)
+            {
+                if (arrival.matched)
+                {
+                    continue;
+                }
+
+                Change *best = nullptr;
+                int bestDistance = INT_MAX;
+
+                for (Change &departure : removed)
+                {
+                    if (departure.matched ||
+                        departure.piece.color != arrival.piece.color ||
+                        (sameType && departure.piece.type != arrival.piece.type))
+                    {
+                        continue;
+                    }
+
+                    const int d = distance(departure.square, arrival.square);
+
+                    if (d < bestDistance)
+                    {
+                        bestDistance = d;
+                        best = &departure;
+                    }
+                }
+
+                if (best == nullptr)
+                {
+                    continue;
+                }
+
+                best->matched = true;
+                arrival.matched = true;
+
+                PieceAnimation animation;
+                animation.kind = AnimationKind::Slide;
+                animation.piece = best->piece;
+                animation.from = dropSquare && dropPoint && *dropSquare == best->square
+                                     ? *dropPoint
+                                     : squarePoint(best->square);
+                animation.to = squarePoint(arrival.square);
+
+                animations_.push_back(animation);
+                hiddenSquares_[arrival.square] = true;
+            }
+        };
+
+        pair(true);
+        pair(false);
+
+        for (const Change &departure : removed)
+        {
+            if (!departure.matched)
+            {
+                PieceAnimation animation;
+                animation.kind = AnimationKind::FadeOut;
+                animation.piece = departure.piece;
+                animation.from = squarePoint(departure.square);
+                animation.to = animation.from;
+                animations_.push_back(animation);
+            }
+        }
+
+        for (const Change &arrival : added)
+        {
+            if (!arrival.matched)
+            {
+                PieceAnimation animation;
+                animation.kind = AnimationKind::FadeIn;
+                animation.piece = arrival.piece;
+                animation.from = squarePoint(arrival.square);
+                animation.to = animation.from;
+                animations_.push_back(animation);
+                hiddenSquares_[arrival.square] = true;
+            }
+        }
+
+        if (animations_.empty())
+        {
+            return;
+        }
+
+        animationStart_ = std::chrono::steady_clock::now();
+        animationDurationMs_ = durationMs;
+        SetTimer(window_, kAnimationTimer, 10, nullptr);
+        invalidateBoard();
+    }
+
+    void ChessApp::startSnapBack(chess::Square square, BoardPoint dropPoint)
+    {
+        animations_.clear();
+        hiddenSquares_.fill(false);
+
+        const chess::Piece piece = game_.position().pieceAt(square);
+
+        if (piece.isEmpty())
+        {
+            invalidateBoard();
+            return;
+        }
+
+        PieceAnimation animation;
+        animation.kind = AnimationKind::Slide;
+        animation.piece = piece;
+        animation.from = dropPoint;
+        animation.to = squarePoint(square);
+
+        animations_.push_back(animation);
+        hiddenSquares_[square] = true;
+
+        animationStart_ = std::chrono::steady_clock::now();
+        animationDurationMs_ = kSnapBackDurationMs;
+        SetTimer(window_, kAnimationTimer, 10, nullptr);
+        invalidateBoard();
+    }
+
+    void ChessApp::finishAnimation()
+    {
+        if (animations_.empty())
+        {
+            return;
+        }
+
+        animations_.clear();
+        hiddenSquares_.fill(false);
+        KillTimer(window_, kAnimationTimer);
+        invalidateBoard();
+    }
+
+    double ChessApp::animationProgress() const
+    {
+        if (animationDurationMs_ <= 0.0)
+        {
+            return 1.0;
+        }
+
+        const double elapsed = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - animationStart_)
+                                   .count();
+
+        return std::clamp(elapsed / animationDurationMs_, 0.0, 1.0);
+    }
+
+    bool ChessApp::isAnimating() const
+    {
+        return !animations_.empty();
+    }
+
+    void ChessApp::onAnimationTick()
+    {
+        if (!isAnimating() || animationProgress() >= 1.0)
+        {
+            finishAnimation();
+            KillTimer(window_, kAnimationTimer);
+            return;
+        }
+
+        invalidateBoard();
+    }
+
+    // --------------------------------------------------------------------
+    // Text helpers
+    // --------------------------------------------------------------------
+
+    std::wstring ChessApp::statusTitle() const
+    {
+        switch (game_.status())
         {
         case chess::GameStatus::Ongoing:
-            return side + L" to move";
+        case chess::GameStatus::Check:
+            return sideName(game_.sideToMove()) + L" to move";
+        case chess::GameStatus::Checkmate:
+            return L"Checkmate";
+        case chess::GameStatus::Stalemate:
+            return L"Stalemate";
+        case chess::GameStatus::Draw:
+            return L"Draw";
+        }
+
+        return L"";
+    }
+
+    std::wstring ChessApp::statusSubtitle() const
+    {
+        switch (game_.status())
+        {
+        case chess::GameStatus::Ongoing:
+            return L"Move " + std::to_wstring(game_.position().fullmoveNumber());
 
         case chess::GameStatus::Check:
-            return side + L" to move - in check";
+            return L"Check!";
 
         case chess::GameStatus::Checkmate:
             return game_.result() == chess::GameResult::WhiteWin
-                       ? L"Checkmate - White wins"
-                       : L"Checkmate - Black wins";
+                       ? L"White wins"
+                       : L"Black wins";
 
         case chess::GameStatus::Stalemate:
-            return L"Stalemate - draw";
+            return L"The game is drawn";
 
         case chess::GameStatus::Draw:
             switch (game_.drawReason())
             {
             case chess::DrawReason::FiftyMove:
-                return L"Draw - fifty-move rule";
-
+                return L"Fifty-move rule";
             case chess::DrawReason::ThreefoldRepetition:
-                return L"Draw - threefold repetition";
-
+                return L"Threefold repetition";
             case chess::DrawReason::InsufficientMaterial:
-                return L"Draw - insufficient material";
-
+                return L"Insufficient material";
             default:
-                return L"Draw";
+                return L"The game is drawn";
             }
         }
 
         return L"";
     }
 
-    void ChessApp::updateStatusText()
+    std::vector<ChessApp::MoveRow> ChessApp::moveRows() const
     {
-        if (statusLabel_ == nullptr)
+        std::vector<MoveRow> rows;
+        const std::vector<chess::MoveRecord> &history = game_.history();
+
+        for (std::size_t i = 0; i < history.size(); ++i)
         {
-            return;
-        }
-
-        const std::wstring text = statusText();
-        SetWindowTextW(statusLabel_, text.c_str());
-
-        if (window_ != nullptr)
-        {
-            std::wstring title = kWindowTitle;
-            title += L" - ";
-            title += text;
-            SetWindowTextW(window_, title.c_str());
-        }
-    }
-
-    std::wstring ChessApp::moveListText() const
-    {
-        std::wstring text;
-        bool lineOpen = false;
-        chess::Color lastColour = chess::Color::White;
-
-        for (const chess::MoveRecord &record : game_.history())
-        {
-            const std::wstring san = toWide(record.san);
+            const chess::MoveRecord &record = history[i];
+            const int index = static_cast<int>(i);
 
             if (record.color == chess::Color::White)
             {
-                if (lineOpen)
-                {
-                    text += L'\n';
-                }
-
-                text += std::to_wstring(record.moveNumber);
-                text += L". ";
-                text += san;
-                lineOpen = true;
+                MoveRow row;
+                row.number = record.moveNumber;
+                row.white = toWide(record.san);
+                row.whiteIndex = index;
+                rows.push_back(row);
+                continue;
             }
-            else
+
+            if (!rows.empty() &&
+                rows.back().blackIndex < 0 &&
+                rows.back().number == record.moveNumber)
             {
-                if (lineOpen &&
-                    lastColour == chess::Color::White)
-                {
-                    text += L' ';
-                    text += san;
-                }
-                else
-                {
-                    if (lineOpen)
-                    {
-                        text += L'\n';
-                    }
-
-                    text += std::to_wstring(record.moveNumber);
-                    text += L"... ";
-                    text += san;
-                    lineOpen = true;
-                }
+                rows.back().black = toWide(record.san);
+                rows.back().blackIndex = index;
+                continue;
             }
 
-            lastColour = record.color;
+            // The game started with Black to move (loaded from FEN).
+            MoveRow row;
+            row.number = record.moveNumber;
+            row.white = L"...";
+            row.black = toWide(record.san);
+            row.blackIndex = index;
+            rows.push_back(row);
         }
 
-        return text;
+        return rows;
     }
 
-    void ChessApp::updateMoveList()
+    void ChessApp::scrollMovesToEnd()
     {
-        if (moveList_ == nullptr)
-        {
-            return;
-        }
+        const float content =
+            static_cast<float>(moveRows().size()) * scalef(kMoveRowHeight);
 
-        const std::wstring text = moveListText();
-        SetWindowTextW(moveList_, text.c_str());
-
-        const LRESULT end =
-            static_cast<LRESULT>(text.size());
-
-        SendMessageW(
-            moveList_,
-            EM_SETSEL,
-            static_cast<WPARAM>(end),
-            static_cast<LPARAM>(end));
-
-        SendMessageW(moveList_, EM_SCROLLCARET, 0, 0);
-    }
-
-    void ChessApp::updateFenText()
-    {
-        if (fenEdit_ == nullptr || GetFocus() == fenEdit_)
-        {
-            return;
-        }
-
-        const std::wstring fen = toWide(game_.getFEN());
-        SetWindowTextW(fenEdit_, fen.c_str());
-    }
-
-    void ChessApp::announceGameOver()
-    {
-        if (announcedGameOver_)
-        {
-            return;
-        }
-
-        const chess::GameStatus status = game_.status();
-
-        if (isTerminal(status))
-        {
-            announcedGameOver_ = true;
-
-            MessageBoxW(
-                window_,
-                statusText().c_str(),
-                L"Game over",
-                MB_OK | MB_ICONINFORMATION);
-        }
+        moveScroll_ = std::max(0.0f, content - layout_.movesArea.Height);
     }
 
     std::wstring ChessApp::toWide(const std::string &text)
@@ -1523,9 +3351,7 @@ namespace chess_ui
             return std::wstring();
         }
 
-        std::wstring result(
-            static_cast<std::size_t>(needed),
-            L'\0');
+        std::wstring result(static_cast<std::size_t>(needed), L'\0');
 
         MultiByteToWideChar(
             CP_UTF8,
@@ -1560,9 +3386,7 @@ namespace chess_ui
             return std::string();
         }
 
-        std::string result(
-            static_cast<std::size_t>(needed),
-            '\0');
+        std::string result(static_cast<std::size_t>(needed), '\0');
 
         WideCharToMultiByte(
             CP_UTF8,
