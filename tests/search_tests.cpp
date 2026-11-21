@@ -385,11 +385,32 @@ std::uint64_t searchBoardPerft(
         require(board.key() == search::SearchBoard(next).key(),
                 "SearchBoard incremental hash key differs after " +
                     moveToUci(move) + " at " + position.toFEN());
+        require(board.psqScore() == search::evaluate(next),
+                "SearchBoard incremental evaluation differs after " +
+                    moveToUci(move) + " at " + position.toFEN());
 
         nodes += searchBoardPerft(next, board, depth - 1);
         board.unmake(move, undo);
 
         require(board.key() == keyBefore, "SearchBoard unmake key differs");
+        require(board.psqScore() == search::evaluate(position),
+                "SearchBoard unmake evaluation differs");
+
+        // Null move: side to move and key change, then come back exactly.
+        if (!inCheck)
+        {
+            const search::SearchBoard::NullUndo nullUndo = board.makeNull();
+            require(board.sideToMove() != (position.sideToMove() ==
+                                                   chess::Color::White
+                                               ? 0
+                                               : 1) &&
+                        board.key() != keyBefore,
+                    "SearchBoard null move did not pass the turn");
+            board.unmakeNull(nullUndo);
+            require(board.key() == keyBefore &&
+                        board.halfmoveClock() == position.halfmoveClock(),
+                    "SearchBoard null move undo differs");
+        }
 
         for (Square square = 0; square < 64; ++square)
         {
@@ -468,6 +489,13 @@ void testSearchFeatures()
     off.quiescence = false;
     off.deltaPruning = false;
     off.repetitionDetection = false;
+    off.nullMove = false;
+    off.lateMoveReductions = false;
+    off.lateMovePruning = false;
+    off.futilityPruning = false;
+    off.reverseFutility = false;
+    off.razoring = false;
+    off.checkExtension = false;
 
     // Exact numbers of the original copy-per-node search.
     search::setSearchOptions(off);
@@ -492,10 +520,19 @@ void testSearchFeatures()
                 "6636 nodes");
     }
 
-    // Move ordering, hash table and PVS only prune more: same score.
+    // Move ordering, hash table and PVS only prune more: same score. (The
+    // selective search options change the score by design, so they are
+    // off here and tested below.)
     search::SearchOptions ordering = defaults;
     ordering.quiescence = false;
     ordering.repetitionDetection = false;
+    ordering.nullMove = false;
+    ordering.lateMoveReductions = false;
+    ordering.lateMovePruning = false;
+    ordering.futilityPruning = false;
+    ordering.reverseFutility = false;
+    ordering.razoring = false;
+    ordering.checkExtension = false;
 
     const char *fens[] = {
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -522,6 +559,50 @@ void testSearchFeatures()
         require(fast.nodes < plain.nodes,
                 std::string("ordering/TT/PVS should search fewer nodes at ") +
                     fen);
+    }
+
+    // Selective search (null move, LMR, futility, ...): far fewer nodes at
+    // the same depth, still a legal move.
+    for (const char *fen : fens)
+    {
+        const Position position = Position::fromFEN(fen);
+        search::SearchOptions full = defaults;
+        full.nullMove = full.lateMoveReductions = full.lateMovePruning =
+            full.futilityPruning = full.reverseFutility = full.razoring =
+                full.checkExtension = false;
+
+        search::setSearchOptions(full);
+        const search::SearchResult wide = search::searchBestMove(position, 6);
+
+        search::setSearchOptions(defaults);
+        const search::SearchResult pruned =
+            search::searchBestMove(position, 6);
+
+        std::cout << "selective off/on depth 6: " << wide.nodes << " vs "
+                  << pruned.nodes << " nodes, " << moveToUci(wide.bestMove)
+                  << " vs " << moveToUci(pruned.bestMove) << " (" << fen
+                  << ")\n";
+
+        require(pruned.hasMove && isLegal(position, pruned.bestMove),
+                std::string("selective search: illegal move at ") + fen);
+        require(pruned.nodes < wide.nodes,
+                std::string("selective search should search fewer nodes "
+                            "at ") +
+                    fen);
+    }
+
+    // WAC.001 (Qg6, mate in 2): the pruning must not hide it.
+    {
+        search::setSearchOptions(defaults);
+        const search::SearchResult wac = search::searchBestMove(
+            Position::fromFEN("2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/"
+                              "R4RK1 w - - 0 1"),
+            6);
+        require(search::mateInMoves(wac.score) == 2 &&
+                    moveToUci(wac.bestMove) == "g3g6",
+                "selective search: WAC.001 should be Qg6 mate in 2, got " +
+                    moveToUci(wac.bestMove) + " " +
+                    std::to_string(wac.score));
     }
 
     // Mate scores survive the hash table (stored relative to the node)
@@ -593,7 +674,21 @@ void testSearchFeatures()
                     search::searchOptions().transpositionTable,
                 "setoption did not switch the search features");
 
+        runUci(engine, out,
+               {"setoption name NullMove value false",
+                "setoption name LMR value false",
+                "setoption name Razoring value true"});
+        require(!search::searchOptions().nullMove &&
+                    !search::searchOptions().lateMoveReductions &&
+                    search::searchOptions().razoring &&
+                    search::searchOptions().futilityPruning,
+                "setoption did not switch the pruning options");
+
         const auto lines = runUci(engine, out, {"uci"});
+        require(std::find(lines.begin(), lines.end(),
+                          "option name NullMove type check default "
+                          "false") != lines.end(),
+                "uci should list the NullMove option");
         require(std::find(lines.begin(), lines.end(),
                           "option name Hash type spin default 16 min 1 max "
                           "4096") != lines.end(),

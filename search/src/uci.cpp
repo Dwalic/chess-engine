@@ -212,7 +212,8 @@ namespace search
             send("option name Hash type spin default " +
                  std::to_string(DefaultHashMb) + " min 1 max 4096");
 
-            // Search feature switches (for measuring; all on by default).
+            // Search feature switches (for measuring; all on by default except
+            // Razoring).
             const SearchOptions options = searchOptions();
             const auto check = [this](const char *name, bool value)
             {
@@ -226,6 +227,13 @@ namespace search
             check("Quiescence", options.quiescence);
             check("DeltaPruning", options.deltaPruning);
             check("RepetitionDetection", options.repetitionDetection);
+            check("NullMove", options.nullMove);
+            check("LMR", options.lateMoveReductions);
+            check("LateMovePruning", options.lateMovePruning);
+            check("Futility", options.futilityPruning);
+            check("ReverseFutility", options.reverseFutility);
+            check("Razoring", options.razoring);
+            check("CheckExtension", options.checkExtension);
             // NNUE network file. Empty = piece-square evaluation (default).
             send("option name EvalFile type string default <empty>");
             send("uciok");
@@ -374,6 +382,20 @@ namespace search
             options.deltaPruning = on;
         else if (lower == "repetitiondetection")
             options.repetitionDetection = on;
+        else if (lower == "nullmove")
+            options.nullMove = on;
+        else if (lower == "lmr")
+            options.lateMoveReductions = on;
+        else if (lower == "latemovepruning")
+            options.lateMovePruning = on;
+        else if (lower == "futility")
+            options.futilityPruning = on;
+        else if (lower == "reversefutility")
+            options.reverseFutility = on;
+        else if (lower == "razoring")
+            options.razoring = on;
+        else if (lower == "checkextension")
+            options.checkExtension = on;
         else
             return; // Unknown options are ignored.
 

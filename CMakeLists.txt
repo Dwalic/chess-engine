@@ -55,6 +55,14 @@ target_include_directories(chess_nnue PUBLIC
     nnue/include
 )
 
+# The NNUE kernels are ~50x slower unoptimised, which made NNUE search in
+# Debug builds (CLion's default profile) crawl at ~150k nps. Optimise this
+# one small library in every configuration; nnue.cpp then also picks its
+# AVX2 kernels at run time when the CPU has AVX2 (no -mavx2 needed).
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(chess_nnue PRIVATE $<$<CONFIG:Debug>:-O2>)
+endif()
+
 # Basic search: piece-value * square-weight evaluation with fixed-depth
 # negamax + alpha-beta, plus its UCI front end. Depends only on the engine
 # core (and threads, for searching while still reading "stop"/"isready").

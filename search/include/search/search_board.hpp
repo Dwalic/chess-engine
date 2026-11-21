@@ -32,6 +32,7 @@
 #include "chess/move.hpp"
 #include "chess/position.hpp"
 #include "nnue/nnue.hpp"
+#include "search/basic_search.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,6 +234,35 @@ namespace search
 
         inline constexpr ZobristKeys Z = makeZobrist();
 
+        // Piece-square value of every piece code (type | colour << 3) on
+        // every square, signed from White's point of view: exactly the
+        // terms search::evaluate() adds up (pieceSquareValue(), negated
+        // for Black). Lets SearchBoard keep the evaluation incrementally.
+        struct PsqTable
+        {
+            int value[16][64]{};
+        };
+
+        constexpr PsqTable makePsq()
+        {
+            PsqTable t{};
+
+            for (int type = 1; type <= 6; ++type)
+            {
+                for (int sq = 0; sq < 64; ++sq)
+                {
+                    t.value[type][sq] =
+                        PieceValue[type] * SquareWeight[sq] / 100;
+                    t.value[type | 8][sq] =
+                        -(PieceValue[type] * SquareWeight[sq ^ 56] / 100);
+                }
+            }
+
+            return t;
+        }
+
+        inline constexpr PsqTable Psq = makePsq();
+
     } // namespace board_detail
 
     // Fixed-capacity move list (no heap). The key is the move ordering
@@ -405,6 +435,68 @@ namespace search
         bool inCheck() const noexcept
         {
             return attacked(kingSquare_[stm_], stm_ ^ 1, all(), 0);
+        }
+
+        // Piece-square evaluation of the current board, kept up to date by
+        // put() / remove(): equal to search::evaluate(mirror()) (White's
+        // view) without the 64-square scan.
+        int psqScore() const noexcept { return psq_; }
+
+        // The same from the side to move's point of view
+        // (= search::evaluateForSideToMove(mirror())).
+        int psqForSideToMove() const noexcept
+        {
+            return stm_ == 0 ? psq_ : -psq_;
+        }
+
+        // Does the side to move have a knight, bishop, rook or queen? Null
+        // move pruning is unsafe without one (zugzwang in pawn endings).
+        bool hasNonPawnMaterial() const noexcept
+        {
+            const int c = stm_ << 3;
+            return (pieces_[Knight | c] | pieces_[Bishop | c] |
+                    pieces_[Rook | c] | pieces_[Queen | c]) != 0;
+        }
+
+        // Null move: pass the turn (search only, never in check). The
+        // pieces do not change, so the NNUE accumulator stack is left
+        // alone (the current entry holds both perspectives). The
+        // fifty-move counter restarts so repetition detection does not
+        // look back across the null move.
+        struct NullUndo
+        {
+            int enPassant;
+            std::uint16_t halfmove;
+        };
+
+        NullUndo makeNull() noexcept
+        {
+            const NullUndo undo{enPassant_, halfmove_};
+
+            keyHistory_[historyCount_++] = key_;
+
+            if (enPassant_ != chess::NoSquare)
+            {
+                key_ ^= board_detail::Z.enPassantFile[enPassant_ & 7];
+                enPassant_ = chess::NoSquare;
+            }
+
+            key_ ^= board_detail::Z.blackToMove;
+            halfmove_ = 0;
+            stm_ ^= 1;
+            mirror_.setSideToMove(stm_ == 0 ? chess::Color::White
+                                            : chess::Color::Black);
+            return undo;
+        }
+
+        void unmakeNull(const NullUndo &undo) noexcept
+        {
+            stm_ ^= 1;
+            mirror_.setSideToMove(stm_ == 0 ? chess::Color::White
+                                            : chess::Color::Black);
+            enPassant_ = undo.enPassant;
+            halfmove_ = undo.halfmove;
+            key_ = keyHistory_[--historyCount_];
         }
 
         // Pseudo-legal moves in chess::MoveGenerator order, appended to
@@ -963,6 +1055,7 @@ namespace search
             }
 
             board_[sq] = code;
+            psq_ += board_detail::Psq.value[code][sq];
             pieces_[code] |= bit(sq);
             occupied_[code >> 3] |= bit(sq);
             mirror_.setPiece(static_cast<chess::Square>(sq), pieceOf(code));
@@ -984,6 +1077,7 @@ namespace search
             }
 
             board_[sq] = Empty;
+            psq_ -= board_detail::Psq.value[code][sq];
             pieces_[code] &= ~bit(sq);
             occupied_[code >> 3] &= ~bit(sq);
             mirror_.setPiece(static_cast<chess::Square>(sq), chess::Piece{});
@@ -1352,6 +1446,7 @@ namespace search
         std::uint8_t castling_{0};
         int enPassant_{chess::NoSquare};
         std::uint16_t halfmove_{0};
+        int psq_{0}; // Piece-square evaluation, White's view.
 
         // Keys of the earlier positions (game history, then the search
         // path); make() pushes, unmake() pops.

@@ -6,6 +6,20 @@
 #include <iterator>
 #include <vector>
 
+// AVX2 kernels for the incremental update and the output layer. They are
+// compiled with a per-function target attribute and picked at run time, so
+// they are also used when the file is built without -mavx2 (e.g. CLion's
+// Debug profile). GCC only: unoptimised builds keep the plain loops (MinGW
+// GCC does not align 32-byte stack spills, which -O0 would produce).
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__OPTIMIZE__)
+#include <immintrin.h>
+#define NNUE_HAVE_AVX2_KERNELS 1
+#define NNUE_AVX2 __attribute__((target("avx2")))
+#else
+#define NNUE_HAVE_AVX2_KERNELS 0
+#endif
+
 namespace nnue
 {
 
@@ -68,6 +82,102 @@ namespace nnue
                        featureIndex(perspective, code, square)) *
                        Hidden;
         }
+
+#if NNUE_HAVE_AVX2_KERNELS
+        bool useAvx2() noexcept
+        {
+#if defined(__AVX2__)
+            return true;
+#else
+            static const bool supported = __builtin_cpu_supports("avx2");
+            return supported;
+#endif
+        }
+
+        // child = parent + rows(a) - rows(s) for one perspective, NA / NS
+        // rows. 16-bit lanes wrap exactly like the scalar int16 casts.
+        template <int NA, int NS>
+        NNUE_AVX2 void updateAvx2(const std::int16_t *in, std::int16_t *out,
+                                  const std::int16_t *const *a,
+                                  const std::int16_t *const *s) noexcept
+        {
+            for (int i = 0; i < Hidden; i += 16)
+            {
+                __m256i v = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(in + i));
+
+                for (int k = 0; k < NA; ++k)
+                {
+                    v = _mm256_add_epi16(
+                        v, _mm256_loadu_si256(
+                               reinterpret_cast<const __m256i *>(a[k] + i)));
+                }
+
+                for (int k = 0; k < NS; ++k)
+                {
+                    v = _mm256_sub_epi16(
+                        v, _mm256_loadu_si256(
+                               reinterpret_cast<const __m256i *>(s[k] + i)));
+                }
+
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), v);
+            }
+        }
+
+        // sum_i clamp(x_i, 0, QA)^2 * w_i over both halves, exactly.
+        // x = clamp(acc) <= 255 and |w| <= 128 (checked when the network is
+        // loaded), so x * w fits in int16 (vpmullw) and madd(x * w, x) gives
+        // exact int32 pair sums. Each int32 lane collects 128 terms of at
+        // most 255 * 255 * 128 (< 2^30 in total), then the lanes are added
+        // in int64.
+        NNUE_AVX2 std::int64_t outputSumAvx2(const std::int16_t *us,
+                                             const std::int16_t *them,
+                                             const std::int16_t *w) noexcept
+        {
+            const __m256i zero = _mm256_setzero_si256();
+            const __m256i qa = _mm256_set1_epi16(QA);
+            __m256i sum0 = zero;
+            __m256i sum1 = zero;
+
+            for (int i = 0; i < Hidden; i += 16)
+            {
+                const __m256i x0 = _mm256_min_epi16(
+                    _mm256_max_epi16(
+                        _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(us + i)),
+                        zero),
+                    qa);
+                const __m256i x1 = _mm256_min_epi16(
+                    _mm256_max_epi16(
+                        _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(them + i)),
+                        zero),
+                    qa);
+                const __m256i w0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(w + i));
+                const __m256i w1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(w + Hidden + i));
+
+                sum0 = _mm256_add_epi32(
+                    sum0, _mm256_madd_epi16(_mm256_mullo_epi16(x0, w0), x0));
+                sum1 = _mm256_add_epi32(
+                    sum1, _mm256_madd_epi16(_mm256_mullo_epi16(x1, w1), x1));
+            }
+
+            const __m256i wide = _mm256_add_epi64(
+                _mm256_add_epi64(
+                    _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum0)),
+                    _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum0, 1))),
+                _mm256_add_epi64(
+                    _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum1)),
+                    _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum1, 1))));
+            const __m128i half = _mm_add_epi64(
+                _mm256_castsi256_si128(wide),
+                _mm256_extracti128_si256(wide, 1));
+
+            return _mm_cvtsi128_si64(half) + _mm_extract_epi64(half, 1);
+        }
+#endif
 
     } // namespace
 
@@ -132,6 +242,19 @@ namespace nnue
         take(net->ftBias, sizeof(net->ftBias));
         take(net->outWeights, sizeof(net->outWeights));
         take(&net->outBias, sizeof(net->outBias));
+
+        // The exporter clips output weights to +-127 (x QB = 64); the
+        // output layer relies on |w| <= 128 so that clamp(acc) * w fits in
+        // 16 bits.
+        for (const std::int16_t w : net->outWeights)
+        {
+            if (w < -128 || w > 128)
+            {
+                error = "output weight " + std::to_string(w) +
+                        " out of range (|w| must be <= 128)";
+                return nullptr;
+            }
+        }
 
         return net;
     }
@@ -238,6 +361,41 @@ namespace nnue
             const std::int16_t *s0 =
                 row(net, removed[0] >> 8, removed[0] & 63, perspective);
 
+#if NNUE_HAVE_AVX2_KERNELS
+            if (useAvx2())
+            {
+                const std::int16_t *a[2] = {a0, nullptr};
+                const std::int16_t *s[2] = {s0, nullptr};
+
+                if (nSub == 2)
+                {
+                    s[1] = row(net, removed[1] >> 8, removed[1] & 63,
+                               perspective);
+                }
+
+                if (nAdd == 2)
+                {
+                    a[1] = row(net, added[1] >> 8, added[1] & 63,
+                               perspective);
+                }
+
+                if (nAdd == 1 && nSub == 1)
+                {
+                    updateAvx2<1, 1>(in, out, a, s);
+                }
+                else if (nAdd == 1)
+                {
+                    updateAvx2<1, 2>(in, out, a, s);
+                }
+                else
+                {
+                    updateAvx2<2, 2>(in, out, a, s);
+                }
+
+                continue;
+            }
+#endif
+
             // One pass per case so every loop is a plain, vectorisable
             // sum of a fixed number of rows.
             if (nAdd == 1 && nSub == 1)
@@ -281,6 +439,16 @@ namespace nnue
         // in the worst case.
         constexpr int Block = 128;
         std::int64_t total = 0;
+
+#if NNUE_HAVE_AVX2_KERNELS
+        if (useAvx2())
+        {
+            total = outputSumAvx2(acc.values[stm], acc.values[stm ^ 1],
+                                  net.outWeights);
+            const std::int64_t output = total / QA + net.outBias;
+            return static_cast<int>(output * Scale / (QA * QB));
+        }
+#endif
 
         for (int side = 0; side < 2; ++side)
         {

@@ -133,6 +133,13 @@ lowercase `true` / `false`.
 | `Quiescence` | check | `true` | Quiescence search on captures |
 | `DeltaPruning` | check | `true` | Delta pruning in quiescence |
 | `RepetitionDetection` | check | `true` | Detects repetitions as draws |
+| `NullMove` | check | `true` | Null move pruning, R = 3 + depth/4 (+eval margin), needs a non-pawn piece, verified at depth >= 10 |
+| `LMR` | check | `true` | Late move reductions for late quiet moves (log table) |
+| `LateMovePruning` | check | `true` | Skips late quiet moves at depth <= 7 in non-PV nodes |
+| `Futility` | check | `true` | Skips quiet moves at depth <= 6 when eval + margin < alpha |
+| `ReverseFutility` | check | `true` | Static null move pruning at depth <= 7 |
+| `Razoring` | check | `false` | Razoring at depth <= 3 (off: missed mates, qsearch has no checks) |
+| `CheckExtension` | check | `true` | Moves that give check are searched 1 ply deeper |
 | `Hash` | spin | `16` | TT size in MB, min 1, max 4096 |
 | `EvalFile` | string | empty | NNUE net path (see below) |
 

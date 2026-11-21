@@ -5,6 +5,7 @@
 #include "chess/move_generator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -331,7 +332,34 @@ namespace search
                 return std::clamp(board.evaluateNnue(), -20000, 20000);
             }
 
-            return evaluateForSideToMove(board.mirror());
+            // Kept incrementally by SearchBoard; the same value as
+            // evaluateForSideToMove(board.mirror()).
+            return board.psqForSideToMove();
+        }
+
+        // Late move reduction table: 0.75 + ln(depth) * ln(move number) /
+        // 2.25 plies (move number counts from 1), truncated.
+        struct LmrTable
+        {
+            int r[64][64]{};
+
+            LmrTable()
+            {
+                for (int d = 1; d < 64; ++d)
+                {
+                    for (int m = 1; m < 64; ++m)
+                    {
+                        r[d][m] = static_cast<int>(
+                            0.75 + std::log(d) * std::log(m) / 2.25);
+                    }
+                }
+            }
+        };
+
+        const LmrTable &lmrTable()
+        {
+            static const LmrTable table;
+            return table;
         }
 
         inline int staticScore(
@@ -402,6 +430,9 @@ namespace search
                 int alpha = -Infinity;
                 const int beta = Infinity;
 
+                rootDepth_ = depth;
+                evalStack_[0] = NoEval;
+
                 Move bestMove = moves.front();
                 int bestScore = -Infinity;
                 bool first = true;
@@ -452,7 +483,8 @@ namespace search
             }
 
         private:
-            int negamax(int depth, int alpha, int beta, int ply)
+            int negamax(int depth, int alpha, int beta, int ply,
+                        bool allowNull = true)
             {
                 if (depth <= 0 && options_.quiescence)
                 {
@@ -479,6 +511,7 @@ namespace search
                     return 0; // Draw by repetition.
                 }
 
+                const bool pvNode = beta - alpha > 1;
                 const int alphaOriginal = alpha;
                 Move hashMove{};
                 bool haveHashMove = false;
@@ -508,31 +541,213 @@ namespace search
                     }
                 }
 
+                // Static evaluation, only needed by the pruning below (and
+                // meaningless in check). "Improving": better than two
+                // plies ago, i.e. after our own previous move.
+                int staticEval = NoEval;
+
+                if (!inCheck && selective_)
+                {
+                    staticEval = evaluateBoard(board_);
+                }
+
+                evalStack_[ply] = staticEval;
+
+                const bool improving = staticEval != NoEval && ply >= 2 &&
+                                       evalStack_[ply - 2] != NoEval &&
+                                       staticEval > evalStack_[ply - 2];
+
+                // Whole-node pruning (non-PV, not in check, no mate bounds).
+                if (!pvNode && staticEval != NoEval &&
+                    beta < MateThreshold && beta > -MateThreshold)
+                {
+                    // Reverse futility: so far above beta that it stays
+                    // there even after a margin per remaining ply.
+                    if (options_.reverseFutility && depth <= 7 &&
+                        staticEval - (improving ? 70 : 90) * depth >= beta)
+                    {
+                        return staticEval;
+                    }
+
+                    // Razoring: hopelessly below alpha; let the quiescence
+                    // search confirm it.
+                    if (options_.razoring && options_.quiescence &&
+                        depth <= 3 && staticEval + 250 * depth < alpha)
+                    {
+                        const int score = quiesce(alpha, alpha + 1, ply);
+
+                        if (context_.aborted)
+                        {
+                            return 0;
+                        }
+
+                        if (score <= alpha)
+                        {
+                            return score;
+                        }
+                    }
+
+                    // Null move pruning.
+                    if (options_.nullMove && allowNull && depth >= 3 &&
+                        staticEval >= beta && board_.hasNonPawnMaterial())
+                    {
+                        const int r = 3 + depth / 4 +
+                                      std::min((staticEval - beta) / 200, 3);
+
+                        const SearchBoard::NullUndo undo = board_.makeNull();
+                        int score = -negamax(depth - 1 - r, -beta, -beta + 1,
+                                             ply + 1, false);
+                        board_.unmakeNull(undo);
+
+                        if (context_.aborted)
+                        {
+                            return 0;
+                        }
+
+                        if (score >= beta)
+                        {
+                            if (score >= MateThreshold)
+                            {
+                                score = beta; // Unproven mate: just a cut.
+                            }
+
+                            if (depth < 10)
+                            {
+                                return score;
+                            }
+
+                            // Deep nodes: verify with a reduced normal
+                            // search (no null move) against zugzwang.
+                            const int verified =
+                                negamax(depth - r, beta - 1, beta, ply, false);
+
+                            if (context_.aborted)
+                            {
+                                return 0;
+                            }
+
+                            if (verified >= beta)
+                            {
+                                return score;
+                            }
+                        }
+                    }
+                }
+
                 int best = -Infinity;
                 Move bestMove{};
                 int legalMoves = 0;
+                int quietMoves = 0;
+
+                // Per-move pruning of quiet moves (non-PV, not in check).
+                const bool lateMovePrune = options_.lateMovePruning &&
+                                           !pvNode && !inCheck && depth <= 7;
+                const int lateMoveLimit =
+                    improving ? 3 + depth * depth : (3 + depth * depth) / 2;
+                const bool futile = options_.futilityPruning && !pvNode &&
+                                    staticEval != NoEval && depth <= 6 &&
+                                    staticEval + 100 + 100 * depth <= alpha;
+                const bool wantGivesCheck =
+                    options_.checkExtension || options_.lateMoveReductions ||
+                    lateMovePrune || futile;
+                const int side = board_.sideToMove();
 
                 // Search one (legal, pseudo-legal checked) move. Returns
                 // true on a beta cutoff.
-                const auto tryMove = [&](const Move &move, bool quiet)
+                const auto tryMove = [&](const Move &move, bool quiet,
+                                         bool killer)
                 {
-                    const SearchBoard::Undo undo = board_.make(move);
-                    int score;
+                    // Never prune the first move, nor while every move so
+                    // far loses to a mate; moves that give check are kept.
+                    const bool prunable =
+                        quiet && legalMoves > 0 && best > -MateThreshold &&
+                        (futile ||
+                         (lateMovePrune && quietMoves >= lateMoveLimit));
 
-                    if (legalMoves == 0 || !options_.principalVariationSearch)
+                    const SearchBoard::Undo undo = board_.make(move);
+                    const bool givesCheck =
+                        wantGivesCheck && board_.inCheck();
+
+                    if (prunable && !givesCheck)
                     {
-                        score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+                        board_.unmake(move, undo);
+                        ++quietMoves;
+                        return false;
+                    }
+
+                    if (quiet)
+                    {
+                        ++quietMoves;
+                    }
+
+                    const bool extend = options_.checkExtension &&
+                                        givesCheck && ply < 2 * rootDepth_;
+                    const int newDepth = depth - 1 + (extend ? 1 : 0);
+
+                    int reduction = 0;
+
+                    if (options_.lateMoveReductions && quiet && depth >= 3 &&
+                        legalMoves >= (pvNode ? 3 : 2) && !inCheck &&
+                        !givesCheck)
+                    {
+                        reduction = lmrTable()
+                                        .r[std::min(depth, 63)]
+                                          [std::min(legalMoves + 1, 63)];
+
+                        if (pvNode)
+                        {
+                            --reduction;
+                        }
+
+                        if (killer)
+                        {
+                            --reduction;
+                        }
+
+                        // Quiet moves with a good cutoff record are
+                        // reduced less.
+                        if (options_.historyHeuristic &&
+                            history_[side][move.from][move.to] >
+                                HistoryLimit / 8)
+                        {
+                            --reduction;
+                        }
+
+                        reduction = std::clamp(reduction, 0, newDepth - 1);
+                    }
+
+                    int score = 0;
+
+                    if (legalMoves == 0)
+                    {
+                        score = -negamax(newDepth, -beta, -alpha, ply + 1);
                     }
                     else
                     {
-                        score =
-                            -negamax(depth - 1, -alpha - 1, -alpha, ply + 1);
+                        bool fullDepth = true;
 
-                        if (score > alpha && score < beta &&
-                            !context_.aborted)
+                        if (reduction > 0)
                         {
-                            score =
-                                -negamax(depth - 1, -beta, -alpha, ply + 1);
+                            score = -negamax(newDepth - reduction, -alpha - 1,
+                                             -alpha, ply + 1);
+                            fullDepth = score > alpha && !context_.aborted;
+                        }
+
+                        if (fullDepth && !options_.principalVariationSearch)
+                        {
+                            score = -negamax(newDepth, -beta, -alpha, ply + 1);
+                        }
+                        else if (fullDepth)
+                        {
+                            score = -negamax(newDepth, -alpha - 1, -alpha,
+                                             ply + 1);
+
+                            if (score > alpha && score < beta &&
+                                !context_.aborted)
+                            {
+                                score =
+                                    -negamax(newDepth, -beta, -alpha, ply + 1);
+                            }
                         }
                     }
 
@@ -574,7 +789,7 @@ namespace search
                     if (board_.isPseudoLegal(hashMove, inCheck) &&
                         board_.isLegal(hashMove, inCheck))
                     {
-                        if (tryMove(hashMove, board_.isQuiet(hashMove)))
+                        if (tryMove(hashMove, board_.isQuiet(hashMove), false))
                         {
                             return finish(best, bestMove, depth, ply,
                                           BoundLower);
@@ -603,7 +818,7 @@ namespace search
                         continue;
                     }
 
-                    if (tryMove(move, false))
+                    if (tryMove(move, false, false))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
@@ -629,7 +844,7 @@ namespace search
 
                         killers[killerCount++] = killer;
 
-                        if (tryMove(killer, true))
+                        if (tryMove(killer, true, true))
                         {
                             return finish(best, bestMove, depth, ply,
                                           BoundLower);
@@ -644,7 +859,6 @@ namespace search
 
                 if (options_.historyHeuristic)
                 {
-                    const int side = board_.sideToMove();
 
                     for (int i = 0; i < list.count; ++i)
                     {
@@ -668,7 +882,7 @@ namespace search
                         continue;
                     }
 
-                    if (tryMove(move, true))
+                    if (tryMove(move, true, false))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
@@ -884,10 +1098,22 @@ namespace search
 
             static constexpr int HistoryLimit = 1 << 20;
 
+            // Static evaluation not computed (in check, or not needed).
+            static constexpr int NoEval = -Infinity;
+
             SearchBoard board_;
             SearchContext &context_;
             const SearchOptions options_;
             TranspositionTable &tt_;
+
+            // Any pruning that needs the static evaluation of a node?
+            const bool selective_ =
+                options_.reverseFutility || options_.razoring ||
+                options_.nullMove || options_.futilityPruning ||
+                options_.lateMovePruning;
+
+            int rootDepth_{1};
+            int evalStack_[MaxPly + 1]{};
 
             Move killers_[MaxPly][2]{};
             int history_[2][64][64]{};
