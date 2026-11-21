@@ -320,9 +320,17 @@ namespace search
         // fifty-move rule applies). Terminal positions are detected at every
         // node, including the leaves, so a mate delivered by the last move
         // searched is seen.
-        // Static evaluation from the side to move's point of view.
+        // Static evaluation from the side to move's point of view: the NNUE
+        // network when one is loaded (UCI EvalFile), else the piece-square
+        // evaluation (the default).
         inline int evaluateBoard(SearchBoard &board)
         {
+            if (board.nnueEnabled())
+            {
+                // Keep network scores well away from the mate range.
+                return std::clamp(board.evaluateNnue(), -20000, 20000);
+            }
+
             return evaluateForSideToMove(board.mirror());
         }
 
@@ -370,6 +378,8 @@ namespace search
                 {
                     board_.addHistory(SearchBoard(earlier).key());
                 }
+
+                board_.enableNnue(nnue::activeNetwork());
 
                 if (options_.transpositionTable)
                 {

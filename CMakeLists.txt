@@ -14,6 +14,17 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Release builds use AVX2 so the NNUE accumulator / output loops
+# auto-vectorise (measured about 2.6x faster NNUE search than plain SSE2; the
+# piece-square search is unchanged). -march=native was only ~10% faster than
+# -mavx2 on the Ryzen 7600X but would make the exe CPU specific. Set
+# -DCHESS_RELEASE_ARCH= (empty) to build without it.
+set(CHESS_RELEASE_ARCH "-mavx2" CACHE STRING "Extra arch flags for Release builds")
+if(CHESS_RELEASE_ARCH)
+    separate_arguments(CHESS_RELEASE_ARCH_LIST NATIVE_COMMAND "${CHESS_RELEASE_ARCH}")
+    add_compile_options("$<$<CONFIG:Release>:${CHESS_RELEASE_ARCH_LIST}>")
+endif()
+
 # Link the MinGW runtime (libstdc++, libgcc, winpthread) statically so the
 # executables run without the compiler's bin directory on PATH.
 if(MINGW)
@@ -33,6 +44,17 @@ target_include_directories(chess_engine_core PUBLIC
     engine/include
 )
 
+# NNUE evaluation (768 -> 512x2 -> 1 SCReLU, int16): loader, accumulator
+# refresh / incremental update and output layer. Used by the search only
+# when a network is loaded with "setoption name EvalFile value <path>".
+add_library(chess_nnue
+    nnue/src/nnue.cpp
+)
+
+target_include_directories(chess_nnue PUBLIC
+    nnue/include
+)
+
 # Basic search: piece-value * square-weight evaluation with fixed-depth
 # negamax + alpha-beta, plus its UCI front end. Depends only on the engine
 # core (and threads, for searching while still reading "stop"/"isready").
@@ -49,6 +71,7 @@ target_include_directories(chess_search PUBLIC
 
 target_link_libraries(chess_search PUBLIC
     chess_engine_core
+    chess_nnue
     Threads::Threads
 )
 
@@ -96,6 +119,9 @@ target_compile_definitions(chess_engine PRIVATE
     UNICODE
     _UNICODE
     NOMINMAX
+    # Fallback location of nets/nn512_v1.nnue for "Opponent: NNUE" (the
+    # app first looks next to the exe and in its parent folders).
+    CHESS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 # Rebuild the resource object when a piece image changes.
@@ -171,9 +197,31 @@ target_compile_definitions(engine_play_tests PRIVATE
     UNICODE
     _UNICODE
     NOMINMAX
+    CHESS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 add_dependencies(engine_play_tests basic_search)
 
 add_test(NAME chess_engine_play
     COMMAND engine_play_tests $<TARGET_FILE:basic_search>)
+
+# NNUE training data converter. Streams the Lichess eval DB from stdin:
+#   zstd -dc data/raw/lichess_db_eval.jsonl.zst | convert_lichess out.bin
+add_executable(convert_lichess
+    tools/nnue/convert_lichess.cpp
+)
+
+target_link_libraries(convert_lichess PRIVATE
+    chess_search
+)
+
+add_executable(nnue_tests
+    tests/nnue_tests.cpp
+)
+
+target_link_libraries(nnue_tests PRIVATE
+    chess_search
+)
+
+add_test(NAME chess_nnue COMMAND nnue_tests
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

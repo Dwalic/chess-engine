@@ -2195,7 +2195,9 @@ namespace chess_ui
                  Gdiplus::StringAlignmentNear);
 
         const Color subtitleColour =
-            status == chess::GameStatus::Check ? kDanger : kTextSecondary;
+            status == chess::GameStatus::Check || !engineNotice_.empty()
+                ? kDanger
+                : kTextSecondary;
 
         drawText(g, statusSubtitle(), bodyFont_.get(), subtitleColour,
                  RectF(textX, card.Y + pad + iconSize * 0.5f, textWidth, iconSize * 0.5f),
@@ -2393,7 +2395,9 @@ namespace chess_ui
             label = L"Load";
             break;
         case ButtonId::Opponent:
-            label = vsEngine_ ? L"Opponent: Basic search" : L"Opponent: Human";
+            label = !vsEngine_    ? L"Opponent: Human"
+                    : engineNnue_ ? L"Opponent: NNUE"
+                                  : L"Opponent: Basic search";
             break;
         default:
             break;
@@ -3064,37 +3068,85 @@ namespace chess_ui
     {
         cancelEngine();
         cancelInteraction();
+        engineNotice_.clear();
 
-        if (vsEngine_)
+        // Human -> Basic search -> NNUE -> Human.
+        if (vsEngine_ && engineNnue_)
         {
             vsEngine_ = false;
+            engineNnue_ = false;
             InvalidateRect(window_, nullptr, FALSE);
             return;
         }
 
-        if (!engine_.running())
+        const bool withNnue = vsEngine_;
+        vsEngine_ = false;
+        engineNnue_ = false;
+
+        if (!startEngine(withNnue))
         {
-            const std::wstring path = defaultEnginePath();
-            std::string error;
-
-            if (!engine_.start(path, error))
-            {
-                const std::wstring message =
-                    L"Could not start the basic_search engine:\n" + path +
-                    L"\n\n" + toWide(error) +
-                    L"\n\nBuild the basic_search target; it must be next to "
-                    L"chess_engine.exe.";
-                MessageBoxW(window_, message.c_str(), L"Engine not available",
-                            MB_OK | MB_ICONERROR);
-                return;
-            }
-
-            engine_.send("ucinewgame");
+            InvalidateRect(window_, nullptr, FALSE);
+            return;
         }
 
         vsEngine_ = true;
+        engineNnue_ = withNnue;
         InvalidateRect(window_, nullptr, FALSE);
         maybeStartEngine();
+    }
+
+    bool ChessApp::startEngine(bool withNnue)
+    {
+        // A fresh process for every engine mode, so a net loaded for the
+        // NNUE mode can never leak into "Basic search" (piece-square eval,
+        // the engine default).
+        engine_.shutdown();
+
+        const std::wstring path = defaultEnginePath();
+        std::string error;
+
+        if (!engine_.start(path, error))
+        {
+            const std::wstring message =
+                L"Could not start the basic_search engine:\n" + path +
+                L"\n\n" + toWide(error) +
+                L"\n\nBuild the basic_search target; it must be next to "
+                L"chess_engine.exe.";
+            MessageBoxW(window_, message.c_str(), L"Engine not available",
+                        MB_OK | MB_ICONERROR);
+            return false;
+        }
+
+        if (withNnue)
+        {
+            // EvalFile must be an absolute path: a relative one is resolved
+            // against the engine's working directory and, when not found,
+            // the engine silently plays with the piece-square evaluation.
+            const std::wstring net = defaultNnuePath();
+            std::string info;
+
+            if (net.empty() || !engine_.loadEvalFile(toUtf8(net), info))
+            {
+                engine_.shutdown();
+                engineNotice_ = L"NNUE net failed to load";
+
+                const std::wstring detail =
+                    net.empty()
+                        ? std::wstring(L"nets/nn512_v1.nnue was not found next to "
+                                       L"chess_engine.exe or in its parent folders.")
+                        : L"Net: " + net + L"\n\nEngine said:\n" + toWide(info);
+                const std::wstring message =
+                    L"The NNUE opponent is not available.\n\n" + detail +
+                    L"\n\nNot playing: the engine would only fall back to the "
+                    L"piece-square evaluation.";
+                MessageBoxW(window_, message.c_str(), L"NNUE net not loaded",
+                            MB_OK | MB_ICONERROR);
+                return false;
+            }
+        }
+
+        engine_.send("ucinewgame");
+        return true;
     }
 
     chess::Color ChessApp::engineColor() const
@@ -3214,6 +3266,7 @@ namespace chess_ui
         if (!move || !game_.isLegalMove(*move))
         {
             vsEngine_ = false;
+            engineNnue_ = false;
             engine_.shutdown();
             const std::wstring message =
                 L"basic_search did not return a legal move (got \"" +
@@ -3479,15 +3532,26 @@ namespace chess_ui
                                     ? std::wstring(L"Check!")
                                     : L"Move " + std::to_wstring(game_.position().fullmoveNumber());
 
+            if (!engineNotice_.empty())
+            {
+                return engineNotice_;
+            }
+
             if (engineThinking_)
             {
-                text += L" · engine thinking...";
+                text += engineNnue_ ? L" · NNUE thinking..."
+                                    : L" · engine thinking...";
             }
             else if (vsEngine_)
             {
                 text += engineColor() == chess::Color::Black
                             ? L" · you play White"
                             : L" · you play Black";
+
+                if (engineNnue_)
+                {
+                    text += L" vs NNUE";
+                }
             }
 
             return text;

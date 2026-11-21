@@ -182,6 +182,46 @@ namespace chess_ui
         return move == "(none)" || move == "0000" ? std::string{} : move;
     }
 
+    bool EngineProcess::loadEvalFile(const std::string &path, std::string &message)
+    {
+        message.clear();
+
+        if (!send("setoption name EvalFile value " + path) || !send("isready"))
+        {
+            message = "cannot talk to the engine";
+            return false;
+        }
+
+        const std::string loaded = "info string NNUE network loaded";
+        bool ok = false;
+        std::string line;
+
+        while (readLine(line))
+        {
+            if (line.compare(0, loaded.size(), loaded) == 0)
+            {
+                ok = true;
+                message = line;
+            }
+            else if (line.compare(0, 12, "info string ") == 0 && !ok)
+            {
+                message = line; // e.g. "info string error: cannot load EvalFile ..."
+            }
+            else if (line.compare(0, 7, "readyok") == 0)
+            {
+                if (message.empty())
+                {
+                    message = "engine did not confirm the net (no info string)";
+                }
+
+                return ok;
+            }
+        }
+
+        message = "engine exited while loading the net";
+        return false;
+    }
+
     void EngineProcess::shutdown()
     {
         if (process_ != nullptr)
@@ -216,29 +256,119 @@ namespace chess_ui
         buffer_.clear();
     }
 
+    namespace
+    {
+
+        // Directory of the running executable, with a trailing separator.
+        std::wstring executableDirectory()
+        {
+            std::wstring path(MAX_PATH, L'\0');
+
+            for (;;)
+            {
+                const DWORD length = GetModuleFileNameW(
+                    nullptr, path.data(), static_cast<DWORD>(path.size()));
+
+                if (length < path.size())
+                {
+                    path.resize(length);
+                    break;
+                }
+
+                path.resize(path.size() * 2);
+            }
+
+            const std::size_t slash = path.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? L"" : path.substr(0, slash + 1);
+        }
+
+        bool isFile(const std::wstring &path)
+        {
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES &&
+                   (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        }
+
+        std::wstring absolutePath(const std::wstring &path)
+        {
+            const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+
+            if (needed == 0)
+            {
+                return path;
+            }
+
+            std::wstring full(needed, L'\0');
+            const DWORD length =
+                GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+            full.resize(length);
+            return full;
+        }
+
+    } // namespace
+
     std::wstring defaultEnginePath()
     {
-        std::wstring path(MAX_PATH, L'\0');
+        return executableDirectory() + L"basic_search.exe";
+    }
 
-        for (;;)
+    std::wstring defaultNnuePath()
+    {
+        const std::wstring relative = L"nets\\nn512_v1.nnue";
+        std::vector<std::wstring> candidates;
+
+        // The exe directory and up to four parents: a build folder such as
+        // <project>/cmake-build-play-nnue/ finds <project>/nets/.
+        std::wstring directory = executableDirectory();
+
+        for (int level = 0; level < 5 && !directory.empty(); ++level)
         {
-            const DWORD length = GetModuleFileNameW(
-                nullptr, path.data(), static_cast<DWORD>(path.size()));
+            candidates.push_back(directory + relative);
 
-            if (length < path.size())
+            const std::size_t end = directory.find_last_not_of(L"\\/");
+
+            if (end == std::wstring::npos)
             {
-                path.resize(length);
                 break;
             }
 
-            path.resize(path.size() * 2);
+            const std::size_t slash = directory.find_last_of(L"\\/", end);
+
+            if (slash == std::wstring::npos)
+            {
+                break;
+            }
+
+            directory.resize(slash + 1);
         }
 
-        const std::size_t slash = path.find_last_of(L"\\/");
-        const std::wstring directory =
-            slash == std::wstring::npos ? L"" : path.substr(0, slash + 1);
+#ifdef CHESS_SOURCE_DIR
+        {
+            const std::string source = CHESS_SOURCE_DIR;
+            candidates.push_back(std::wstring(source.begin(), source.end()) +
+                                 L"\\" + relative);
+        }
+#endif
 
-        return directory + L"basic_search.exe";
+        for (const std::wstring &candidate : candidates)
+        {
+            if (isFile(candidate))
+            {
+                std::wstring full = absolutePath(candidate);
+
+                for (wchar_t &c : full)
+                {
+                    if (c == L'\\')
+                    {
+                        c = L'/';
+                    }
+                }
+
+                return full;
+            }
+        }
+
+        return {};
     }
 
 } // namespace chess_ui

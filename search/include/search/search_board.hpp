@@ -22,9 +22,16 @@
 //
 // A chess::Position copy of the board ("mirror") is kept in sync so the
 // unchanged evaluate() can be called on it directly.
+//
+// Optional NNUE accumulator stack (enableNnue()): one accumulator pair per
+// ply. make() only records which feature rows the move adds and removes
+// (lazy); the child accumulator is written as parent + added - removed in
+// one fused pass the first time evaluateNnue() needs it. unmake() just pops.
+// With no network enabled none of this runs and nothing else changes.
 
 #include "chess/move.hpp"
 #include "chess/position.hpp"
+#include "nnue/nnue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -532,6 +539,65 @@ namespace search
             return false;
         }
 
+        // Switch the NNUE accumulator stack on (net != nullptr) or off.
+        // Does a full refresh of the current position as the stack root.
+        void enableNnue(const nnue::Network *net)
+        {
+            net_ = net;
+
+            if (!net_)
+            {
+                return;
+            }
+
+            if (!nnueStack_)
+            {
+                nnueStack_ = std::make_unique<NnueEntry[]>(NnueCapacity);
+            }
+
+            nnuePly_ = 0;
+            nnue::refresh(*net_, board_, nnueStack_[0].acc);
+            nnueStack_[0].computed = true;
+        }
+
+        bool nnueEnabled() const noexcept { return net_ != nullptr; }
+
+        // Accumulator of the current position, brought up to date lazily:
+        // walk back to the last computed ply, then apply each recorded move
+        // as one fused parent + added - removed pass. Requires enableNnue().
+        const nnue::Accumulator &nnueAccumulator() noexcept
+        {
+            int i = nnuePly_;
+
+            while (!nnueStack_[i].computed)
+            {
+                --i;
+            }
+
+            for (; i < nnuePly_; ++i)
+            {
+                NnueEntry &child = nnueStack_[i + 1];
+                nnue::update(*net_, nnueStack_[i].acc, child.acc, child.added,
+                             child.nAdd, child.removed, child.nSub);
+                child.computed = true;
+            }
+
+            return nnueStack_[nnuePly_].acc;
+        }
+
+        // NNUE evaluation (side to move's view, cp). Requires enableNnue().
+        int evaluateNnue() noexcept
+        {
+            return nnue::evaluate(*net_, nnueAccumulator(), stm_);
+        }
+
+        // Full refresh of the current position into acc (for tests).
+        void nnueRefresh(const nnue::Network &net,
+                         nnue::Accumulator &acc) const noexcept
+        {
+            nnue::refresh(net, board_, acc);
+        }
+
         Undo make(const chess::Move &move) noexcept
         {
             const int us = stm_;
@@ -595,6 +661,18 @@ namespace search
                 remove(rookFrom);
                 put(rookTo, rook);
 
+                if (net_)
+                {
+                    NnueEntry &e = nnueStack_[++nnuePly_];
+                    e.computed = false;
+                    e.nAdd = 2;
+                    e.nSub = 2;
+                    e.added[0] = packFeature(piece, to);
+                    e.added[1] = packFeature(rook, rookTo);
+                    e.removed[0] = packFeature(piece, from);
+                    e.removed[1] = packFeature(rook, rookFrom);
+                }
+
                 break;
             }
 
@@ -606,6 +684,22 @@ namespace search
             default:
                 put(to, piece);
                 break;
+            }
+
+            if (net_ && move.type != chess::MoveType::Castling)
+            {
+                NnueEntry &e = nnueStack_[++nnuePly_];
+                e.computed = false;
+                e.nAdd = 1;
+                e.added[0] = packFeature(board_[to], to);
+                e.removed[0] = packFeature(piece, from);
+                e.nSub = 1;
+
+                if (captured)
+                {
+                    e.removed[1] = packFeature(captured, capturedSquare);
+                    e.nSub = 2;
+                }
             }
 
             enPassant_ = chess::NoSquare;
@@ -645,6 +739,11 @@ namespace search
 
         void unmake(const chess::Move &move, const Undo &undo) noexcept
         {
+            if (net_)
+            {
+                --nnuePly_;
+            }
+
             stm_ ^= 1;
             mirror_.setSideToMove(stm_ == 0 ? chess::Color::White
                                             : chess::Color::Black);
@@ -1263,6 +1362,30 @@ namespace search
         std::uint64_t keyHistory_[MaxGameHistory + MaxSearchPly];
 
         chess::Position mirror_;
+
+        // NNUE accumulator stack (allocated by enableNnue()). Entry 0 is the
+        // root; entry p holds the rows changed by the move into ply p.
+        struct NnueEntry
+        {
+            nnue::Accumulator acc;
+            std::uint16_t added[2];
+            std::uint16_t removed[2];
+            std::uint8_t nAdd;
+            std::uint8_t nSub;
+            bool computed;
+        };
+
+        static constexpr int NnueCapacity = MaxSearchPly + 1;
+
+        static constexpr std::uint16_t packFeature(std::uint8_t code,
+                                                   int square) noexcept
+        {
+            return static_cast<std::uint16_t>(code << 8 | square);
+        }
+
+        const nnue::Network *net_{nullptr};
+        std::unique_ptr<NnueEntry[]> nnueStack_;
+        int nnuePly_{0};
     };
 
 } // namespace search

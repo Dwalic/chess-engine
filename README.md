@@ -203,6 +203,15 @@ from its own folder as a UCI engine (`uci`, `isready`, `ucinewgame`,
 `position fen <start> moves ...`, `go movetime`, reading `bestmove`), so the
 two executables must stay together.
 
+The button cycles **Human -> Basic search -> NNUE -> Human**. **Opponent:
+NNUE** starts a fresh engine and loads `nets/nn512_v1.nnue` with
+`setoption name EvalFile value <absolute path>` (found by walking up from the
+exe folder, so any build folder inside the project works). The app only
+switches to NNUE when the engine answers `info string NNUE network loaded`;
+otherwise it shows "NNUE net failed to load" in the status card and a dialog,
+instead of silently playing the piece-square eval. **Basic search** always
+starts a fresh engine without a net (piece-square, the engine default).
+
 `engine_play_tests` (CTest `chess_engine_play`) drives the same UCI client
 without the window and checks every engine reply is legal. Human moves can be
 piped in:
@@ -224,6 +233,38 @@ cutechess-cli.exe -engine cmd=cmake-build-search\basic_search.exe name=BasicSear
   -each tc=10+0.1 -games 2 -repeat -recover -pgnout matches\basic_vs_sf1320.pgn
 ```
 
+### NNUE evaluation (optional, off by default)
+
+`nnue/` holds a `768 -> 512x2 -> 1` SCReLU network (plain piece-square
+inputs, int16 weights, QA 255 / QB 64). It is only used when a net is loaded:
+
+```text
+setoption name EvalFile value nets/nn512_v1.nnue
+```
+
+Relative paths are resolved from the engine's working directory, which GUIs
+and cutechess often set elsewhere, so pass an absolute path there (for example
+`option.EvalFile=C:/.../chess-engine/nets/nn512_v1.nnue`). Check for
+`info string NNUE network loaded` in the engine output.
+
+An empty value (or `none`) switches back to the piece-square evaluation, and a
+file that fails to load (missing, wrong size/format, bad checksum) also falls
+back to it with an `info string error`. The search keeps a lazily updated
+accumulator stack in `SearchBoard` (make records the changed rows, eval applies
+parent + added - removed in one pass, unmake pops).
+
+Training pipeline (`tools/nnue/`, all paths are arguments):
+
+```bash
+# 1. stream the Lichess eval DB (never decompressed to disk) -> 72-byte records
+zstd -dc data/raw/lichess_db_eval.jsonl.zst | cmake-build-release-bench/convert_lichess.exe data/processed/nn512_v1/all.bin 0.33 1
+python tools/nnue/subsample.py --src data/processed/nn512_v1/all.bin --out data/processed/nn512_v1/train50m.bin --count 50000000
+# 2. train on the GPU (.venv with CUDA PyTorch), 3. export int16 net, 4. reference positions for the C++ test
+.venv/Scripts/python tools/nnue/train.py --data data/processed/nn512_v1/train50m.bin --out models/nn512_v1 --budget-min 95
+.venv/Scripts/python tools/nnue/export.py --ckpt models/nn512_v1/best.pt --out nets/nn512_v1.nnue
+.venv/Scripts/python tools/nnue/check_quant.py --ckpt models/nn512_v1/best.pt --nnue nets/nn512_v1.nnue --data data/processed/nn512_v1/train50m.bin --out tools/nnue/test_positions.txt
+```
+
 ## Testing
 
 The project uses CTest.
@@ -243,6 +284,7 @@ Current test suites:
 | `chess_notation` | UCI and SAN notation functionality |
 | `chess_search` | Basic search: evaluation symmetry, mate in one, stalemate, UCI protocol, search board perft/hash checks, search feature switches |
 | `chess_engine_play` | Plays against `basic_search.exe` through the GUI's UCI client and checks every reply is legal |
+| `chess_nnue` | NNUE file format/checksum, incremental accumulator = full refresh over random games, colour symmetry, C++ vs PyTorch eval (within 5 cp) |
 
 Perft tests currently cover:
 

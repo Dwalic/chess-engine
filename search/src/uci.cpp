@@ -1,6 +1,7 @@
 #include "search/uci.hpp"
 
 #include "chess/notation.hpp"
+#include "nnue/nnue.hpp"
 #include "search/search_board.hpp"
 
 #include <algorithm>
@@ -225,6 +226,8 @@ namespace search
             check("Quiescence", options.quiescence);
             check("DeltaPruning", options.deltaPruning);
             check("RepetitionDetection", options.repetitionDetection);
+            // NNUE network file. Empty = piece-square evaluation (default).
+            send("option name EvalFile type string default <empty>");
             send("uciok");
         }
         else if (command == "ucinewgame")
@@ -258,6 +261,14 @@ namespace search
             send("eval (white) " + std::to_string(evaluate(position_)) +
                  " cp, (side to move) " +
                  std::to_string(evaluateForSideToMove(position_)) + " cp");
+
+            if (const nnue::Network *net = nnue::activeNetwork())
+            {
+                SearchBoard board(position_);
+                board.enableNnue(net);
+                send("nnue eval (side to move) " +
+                     std::to_string(board.evaluateNnue()) + " cp");
+            }
         }
         else if (command == "d")
         {
@@ -314,6 +325,26 @@ namespace search
 
         const bool on = value == "true" || value == "1" || value == "on";
         SearchOptions options = searchOptions();
+
+        if (lower == "evalfile")
+        {
+            std::string error;
+
+            if (nnue::setActiveNetwork(value, error))
+            {
+                send(nnue::activeNetwork()
+                         ? "info string NNUE network loaded: " + value
+                         : std::string("info string NNUE off, using the "
+                                       "piece-square evaluation"));
+            }
+            else
+            {
+                send("info string error: cannot load EvalFile " + value +
+                     " (" + error + "), using the piece-square evaluation");
+            }
+
+            return;
+        }
 
         if (lower == "hash")
         {

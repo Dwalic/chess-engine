@@ -41,6 +41,15 @@ namespace chess_ui
         std::string bestMove(const std::string &positionCommand,
                              const std::string &goCommand);
 
+        // Loads an NNUE net: sends "setoption name EvalFile value <path>"
+        // and "isready", then reads up to "readyok". Returns true only when
+        // the engine answered "info string NNUE network loaded". message
+        // gets the engine's info string (or a reason when nothing came back).
+        // The path must be absolute: the engine resolves a relative one
+        // against its own working directory and silently falls back to the
+        // piece-square evaluation when the file is not found.
+        bool loadEvalFile(const std::string &path, std::string &message);
+
         // Sends "quit", waits briefly, then terminates the process if needed.
         void shutdown();
 
@@ -56,5 +65,12 @@ namespace chess_ui
 
     // basic_search.exe next to the running executable.
     std::wstring defaultEnginePath();
+
+    // Absolute path of the NNUE net (nets/nn512_v1.nnue) used by the
+    // "Opponent: NNUE" mode, with forward slashes. Looks in the executable's
+    // directory and its parents (so a build folder inside the project finds
+    // <project>/nets/), then in CHESS_SOURCE_DIR when that is defined at
+    // compile time. Empty when the file is not found.
+    std::wstring defaultNnuePath();
 
 } // namespace chess_ui

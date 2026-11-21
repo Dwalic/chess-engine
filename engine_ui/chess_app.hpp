@@ -295,6 +295,7 @@ namespace chess_ui
         // the board is flipped). The search runs on a worker thread; the
         // result comes back to the UI thread as kEngineMoveMessage.
         void toggleOpponent();
+        bool startEngine(bool withNnue);
         chess::Color engineColor() const;
         bool isEngineTurn() const;
         void maybeStartEngine();
@@ -397,8 +398,15 @@ namespace chess_ui
 
         // Engine opponent state. engineGeneration_ is bumped whenever the
         // game changes under a running search so a stale answer is dropped.
+        // The Opponent button cycles Human -> Basic search (piece-square
+        // eval) -> NNUE (same engine with nets/nn512_v1.nnue loaded through
+        // EvalFile) -> Human. engineNnue_ is only true while vsEngine_ is.
+        // engineNotice_ is a short error shown in the status line (for
+        // example when the net failed to load); cleared on the next toggle.
         EngineProcess engine_;
         bool vsEngine_{false};
+        bool engineNnue_{false};
+        std::wstring engineNotice_;
         bool engineThinking_{false};
         unsigned engineGeneration_{0};
         std::thread engineThread_;

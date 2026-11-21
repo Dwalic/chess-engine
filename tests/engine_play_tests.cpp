@@ -217,6 +217,65 @@ int main(int argc, char **argv)
         }
 
         engine.shutdown();
+
+        // 5. "Opponent: NNUE": a fresh engine loads nets/nn512_v1.nnue with
+        // an absolute EvalFile path (as the GUI does), must confirm it with
+        // "info string NNUE network loaded" and still play legal moves. A
+        // bad path must be reported as a failure, not silently accepted.
+        // Skipped when the net is not present (nets/ is not in git).
+        std::cout << "NNUE opponent\n";
+        const std::wstring net = chess_ui::defaultNnuePath();
+
+        if (net.empty())
+        {
+            std::cout << "  skipped: nets/nn512_v1.nnue not found\n";
+        }
+        else
+        {
+            const std::string netUtf8(net.begin(), net.end());
+            require(netUtf8.size() > 2 && netUtf8[1] == ':',
+                    "net path is not absolute: " + netUtf8);
+
+            chess_ui::EngineProcess nnueEngine;
+            require(nnueEngine.start(path, error), "cannot start engine: " + error);
+
+            std::string info;
+            require(!nnueEngine.loadEvalFile("C:/does/not/exist.nnue", info),
+                    "a missing EvalFile was reported as loaded");
+            std::cout << "  bad path: " << info << "\n";
+
+            require(nnueEngine.loadEvalFile(netUtf8, info),
+                    "NNUE net did not load: " + info);
+            std::cout << "  " << info << "\n";
+
+            nnueEngine.send("ucinewgame");
+            chess::Game game;
+            const std::string startFen = game.getFEN();
+
+            for (const std::string &wanted : {"e2e4", "g1f3", "f1c4"})
+            {
+                if (over(game))
+                {
+                    break;
+                }
+
+                humanMove(game, wanted);
+
+                if (!over(game))
+                {
+                    engineMove(nnueEngine, startFen, game);
+                }
+            }
+
+            const std::string fen =
+                "r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4";
+            chess::Game mate(fen);
+            engineMove(nnueEngine, fen, mate);
+            require(mate.status() == chess::GameStatus::Checkmate,
+                    "NNUE engine missed mate in one");
+
+            nnueEngine.shutdown();
+        }
     }
     catch (const std::exception &error)
     {
