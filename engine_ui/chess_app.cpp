@@ -2224,7 +2224,14 @@ namespace chess_ui
         const std::vector<MoveRow> rows = moveRows();
         const int plies = static_cast<int>(game_.history().size());
 
-        if (plies > 0)
+        if (lastSearch_)
+        {
+            // "depth 9  nodes 1,234,567" for the engine's last move.
+            drawText(g, searchInfoLabel(*lastSearch_), smallFont_.get(), kTextSecondary,
+                     RectF(card.X + pad, card.Y, card.Width - 2.0f * pad, headerHeight),
+                     Gdiplus::StringAlignmentFar);
+        }
+        else if (plies > 0)
         {
             const int fullMoves = (plies + 1) / 2;
             drawText(g, std::to_wstring(fullMoves) + (fullMoves == 1 ? L" move" : L" moves"),
@@ -2975,6 +2982,7 @@ namespace chess_ui
         cancelInteraction();
         nav_.followLatest();
         game_.reset();
+        lastSearch_.reset();
         startFen_ = game_.getFEN();
         gameOverDismissed_ = false;
 
@@ -2997,6 +3005,8 @@ namespace chess_ui
         {
             return;
         }
+
+        lastSearch_.reset();
 
         // Undo always changes the live game, so show the latest position.
         nav_.followLatest();
@@ -3102,6 +3112,7 @@ namespace chess_ui
         {
             game_.loadFEN(toUtf8(text));
             startFen_ = game_.getFEN();
+            lastSearch_.reset();
             nav_.followLatest();
         }
         catch (const std::exception &error)
@@ -3296,6 +3307,7 @@ namespace chess_ui
         cancelInteraction();
         returnToLatest();
         engineNotice_.clear();
+        lastSearch_.reset();
 
         // Human -> Basic search -> NNUE -> Human.
         if (vsEngine_ && engineNnue_)
@@ -3433,11 +3445,15 @@ namespace chess_ui
         engineThinking_ = true;
         engineThread_ = std::thread([this, generation, position, go, window]
         {
-            const std::string move = engine_.bestMove(position, go);
+            SearchInfo info;
+            info.depth = -1;
+            const std::string move = engine_.bestMove(position, go, &info);
 
             {
                 std::lock_guard<std::mutex> lock(engineMutex_);
                 engineResult_ = move;
+                engineResultInfo_ = info.depth >= 0 ? std::optional<SearchInfo>(info)
+                                                    : std::nullopt;
                 engineResultGeneration_ = generation;
             }
 
@@ -3464,16 +3480,19 @@ namespace chess_ui
 
         std::lock_guard<std::mutex> lock(engineMutex_);
         engineResult_.reset();
+        engineResultInfo_.reset();
     }
 
     void ChessApp::onEngineMove()
     {
         std::optional<std::string> result;
+        std::optional<SearchInfo> info;
         unsigned generation = 0;
 
         {
             std::lock_guard<std::mutex> lock(engineMutex_);
             result.swap(engineResult_);
+            info.swap(engineResultInfo_);
             generation = engineResultGeneration_;
         }
 
@@ -3513,6 +3532,7 @@ namespace chess_ui
             return;
         }
 
+        lastSearch_ = info;
         playMove(*move, std::nullopt);
     }
 

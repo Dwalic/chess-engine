@@ -11,6 +11,7 @@
 //   echo e2e4 g1f3 f1c4 | engine_play_tests basic_search.exe --stdin
 
 #include "engine_process.hpp"
+#include "search_info.hpp"
 #include "think_time.hpp"
 
 #include "chess/game.hpp"
@@ -55,10 +56,16 @@ namespace
                     const std::string &startFen,
                     chess::Game &game)
     {
+        chess_ui::SearchInfo info;
+        info.depth = -1;
         const std::string reply =
-            engine.bestMove(positionCommand(startFen, game), chess_ui::goMoveTimeCommand(200));
+            engine.bestMove(positionCommand(startFen, game), chess_ui::goMoveTimeCommand(200),
+                            &info);
 
         require(!reply.empty(), "engine returned no move");
+        // The GUI shows these after every engine move.
+        require(info.depth >= 1 && info.nodes > 0,
+                "no \"info depth ... nodes ...\" line before bestmove");
 
         const std::optional<chess::Move> move =
             chess::parseUciMove(game.position(), reply);
@@ -69,7 +76,8 @@ namespace
         const std::string san = chess::moveToSan(game.position(), *move);
         require(game.makeMove(*move), "could not play engine move " + reply);
 
-        std::cout << "  engine: " << reply << " (" << san << ")\n";
+        std::cout << "  engine: " << reply << " (" << san << ")  depth " << info.depth
+                  << " nodes " << info.nodes << "\n";
     }
 
     void humanMove(chess::Game &game, const std::string &wanted)
@@ -119,6 +127,31 @@ namespace
         std::cout << "think time presets ok\n";
     }
 
+    // Depth / nodes parsing of UCI info lines and the GUI label.
+    void checkSearchInfo()
+    {
+        using namespace chess_ui;
+
+        SearchInfo info;
+        require(parseSearchInfo("info depth 9 score cp 31 nodes 1234567 nps 900000 time 1371 pv e2e4",
+                                info) &&
+                    info.depth == 9 && info.nodes == 1234567,
+                "info line with depth and nodes not parsed");
+        require(!parseSearchInfo("info string NNUE network loaded: x depth 3 nodes 5", info) &&
+                    info.depth == 9,
+                "info string line changed the search info");
+        require(!parseSearchInfo("info depth 4", info) && info.depth == 9,
+                "info line without nodes changed the search info");
+        require(!parseSearchInfo("bestmove e2e4", info), "bestmove parsed as info");
+        require(searchInfoLabel(info) == L"depth 9  nodes 1,234,567", "search info label");
+        require(groupThousands(0) == L"0" && groupThousands(999) == L"999" &&
+                    groupThousands(1000) == L"1,000" &&
+                    groupThousands(123456789) == L"123,456,789",
+                "thousands separators");
+
+        std::cout << "search info parsing ok\n";
+    }
+
     bool over(const chess::Game &game)
     {
         const chess::GameStatus status = game.status();
@@ -139,6 +172,7 @@ int main(int argc, char **argv)
     try
     {
         checkThinkTime();
+        checkSearchInfo();
 
         const std::string pathUtf8 = argv[1];
         const std::wstring path(pathUtf8.begin(), pathUtf8.end());

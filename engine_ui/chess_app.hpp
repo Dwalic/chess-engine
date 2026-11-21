@@ -434,7 +434,11 @@ namespace chess_ui
         std::thread engineThread_;
         std::mutex engineMutex_;
         std::optional<std::string> engineResult_;
+        std::optional<SearchInfo> engineResultInfo_;
         unsigned engineResultGeneration_{0};
+        // Depth and nodes of the engine's last move, shown in the move list
+        // header. Cleared on new game, undo, FEN load and opponent change.
+        std::optional<SearchInfo> lastSearch_;
         std::string startFen_;
 
         // Browsing state. viewGame_ is the live game replayed up to the

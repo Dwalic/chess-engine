@@ -4,6 +4,8 @@
 // talks to it over its stdin / stdout pipes. Used by the GUI to play against
 // the engine and by tests/engine_play_tests.cpp. Win32 only, no GUI code.
 
+#include "search_info.hpp"
+
 #include <windows.h>
 
 #include <mutex>
@@ -38,8 +40,12 @@ namespace chess_ui
 
         // Sends "position ..." and "go ...", waits for the answer and returns
         // the move from "bestmove <move>" (empty on failure or "(none)").
+        // When info is given it gets the depth and nodes of the last
+        // "info ... depth ... nodes ..." line before "bestmove" (left
+        // unchanged when the engine sent none).
         std::string bestMove(const std::string &positionCommand,
-                             const std::string &goCommand);
+                             const std::string &goCommand,
+                             SearchInfo *info = nullptr);
 
         // Loads an NNUE net: sends "setoption name EvalFile value <path>"
         // and "isready", then reads up to "readyok". Returns true only when

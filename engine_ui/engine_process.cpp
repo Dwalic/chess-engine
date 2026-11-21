@@ -165,12 +165,32 @@ namespace chess_ui
     }
 
     std::string EngineProcess::bestMove(const std::string &positionCommand,
-                                        const std::string &goCommand)
+                                        const std::string &goCommand,
+                                        SearchInfo *info)
     {
-        std::string line;
+        if (!send(positionCommand) || !send(goCommand))
+        {
+            return {};
+        }
 
-        if (!send(positionCommand) || !send(goCommand) ||
-            !waitFor("bestmove", &line))
+        std::string line;
+        bool done = false;
+
+        while (readLine(line))
+        {
+            if (line.compare(0, 8, "bestmove") == 0)
+            {
+                done = true;
+                break;
+            }
+
+            if (info != nullptr)
+            {
+                parseSearchInfo(line, *info);
+            }
+        }
+
+        if (!done)
         {
             return {};
         }
