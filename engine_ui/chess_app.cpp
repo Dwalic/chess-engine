@@ -1618,8 +1618,9 @@ namespace chess_ui
     void ChessApp::drawHighlights(Gdiplus::Graphics &g)
     {
         Gdiplus::SolidBrush highlight(kHighlight);
+        const chess::Game &shown = shownGame();
 
-        if (const std::optional<chess::Move> last = game_.lastMove())
+        if (const std::optional<chess::Move> last = shown.lastMove())
         {
             g.FillRectangle(&highlight, squareRect(last->from));
             g.FillRectangle(&highlight, squareRect(last->to));
@@ -1630,13 +1631,13 @@ namespace chess_ui
             g.FillRectangle(&highlight, squareRect(selectedSquare_));
         }
 
-        if (game_.isInCheck())
+        if (shown.isInCheck())
         {
-            const chess::Piece king{chess::PieceType::King, game_.sideToMove()};
+            const chess::Piece king{chess::PieceType::King, shown.sideToMove()};
 
             for (chess::Square square = 0; square < 64; ++square)
             {
-                if (game_.position().pieceAt(square) != king)
+                if (shown.position().pieceAt(square) != king)
                 {
                     continue;
                 }
@@ -1752,7 +1753,7 @@ namespace chess_ui
 
     void ChessApp::drawPieces(Gdiplus::Graphics &g)
     {
-        const chess::Position &position = game_.position();
+        const chess::Position &position = shownGame().position();
 
         for (chess::Square square = 0; square < 64; ++square)
         {
@@ -1936,7 +1937,7 @@ namespace chess_ui
     bool ChessApp::gameOverOverlayVisible() const
     {
         return isTerminal(game_.status()) && !gameOverDismissed_ &&
-               animations_.empty() && !promotion_;
+               animations_.empty() && !promotion_ && !isBrowsing();
     }
 
     void ChessApp::drawGameOverOverlay(Gdiplus::Graphics &g)
@@ -2040,7 +2041,8 @@ namespace chess_ui
         const RectF &rect,
         chess::Color color)
     {
-        const chess::Position &position = game_.position();
+        const chess::Game &shown = shownGame();
+        const chess::Position &position = shown.position();
 
         // Count material on the board for both sides.
         std::array<std::array<int, 7>, 2> counts{};
@@ -2125,7 +2127,7 @@ namespace chess_ui
         }
 
         // "To move" pill on the right.
-        if (!isTerminal(game_.status()) && game_.sideToMove() == color)
+        if (!isTerminal(shown.status()) && shown.sideToMove() == color)
         {
             const float pillWidth = scalef(70.0f);
             const float pillHeight = scalef(24.0f);
@@ -2162,13 +2164,14 @@ namespace chess_ui
         const RectF &card = layout_.statusCard;
         fillRoundedRect(g, card, scalef(10.0f), kCard);
 
-        const chess::GameStatus status = game_.status();
+        const chess::Game &shown = shownGame();
+        const chess::GameStatus status = shown.status();
 
-        chess::Color iconColour = game_.sideToMove();
+        chess::Color iconColour = shown.sideToMove();
 
         if (status == chess::GameStatus::Checkmate)
         {
-            iconColour = game_.result() == chess::GameResult::WhiteWin
+            iconColour = shown.result() == chess::GameResult::WhiteWin
                              ? chess::Color::White
                              : chess::Color::Black;
         }
@@ -2195,7 +2198,8 @@ namespace chess_ui
                  Gdiplus::StringAlignmentNear);
 
         const Color subtitleColour =
-            status == chess::GameStatus::Check || !engineNotice_.empty()
+            isBrowsing() ? kPrimary
+            : status == chess::GameStatus::Check || !engineNotice_.empty()
                 ? kDanger
                 : kTextSecondary;
 
@@ -2246,7 +2250,9 @@ namespace chess_ui
         const float rowHeight = scalef(kMoveRowHeight);
         const float numberWidth = scalef(46.0f);
         const float columnWidth = (area.Width - 2.0f * pad - numberWidth) / 2.0f;
-        const int lastIndex = plies - 1;
+        // The highlighted move is the one that led to the shown position
+        // (the last move unless an older position is being viewed).
+        const int lastIndex = nav_.viewedMoveIndex(plies);
 
         Gdiplus::SolidBrush altBrush(kCardAlt);
 
@@ -2482,6 +2488,23 @@ namespace chess_ui
             return;
         }
 
+        if (contains(layout_.movesArea, x, y))
+        {
+            // Clicking a move shows the position right after it (view
+            // only); clicking the last move returns to the live position.
+            if (const std::optional<int> index = moveIndexAt(x, y))
+            {
+                const chess::Position before = shownGame().position();
+
+                if (nav_.selectMove(*index, livePlies()))
+                {
+                    showNavigation(before);
+                }
+            }
+
+            return;
+        }
+
         if (gameOverOverlayVisible())
         {
             if (contains(overlayButton_, x, y))
@@ -2702,6 +2725,10 @@ namespace chess_ui
         {
             cursor = IDC_IBEAM;
         }
+        else if (moveIndexAt(x, y))
+        {
+            cursor = IDC_HAND;
+        }
         else if (gameOverOverlayVisible())
         {
             cursor = contains(overlayButton_, x, y) ? IDC_HAND : nullptr;
@@ -2747,6 +2774,34 @@ namespace chess_ui
         else if (!control && key == 'F')
         {
             flipBoard();
+        }
+        else if (key == VK_LEFT || key == VK_RIGHT ||
+                 key == VK_HOME || key == VK_END)
+        {
+            const int plies = livePlies();
+            const chess::Position before = shownGame().position();
+            bool changed = false;
+
+            switch (key)
+            {
+            case VK_LEFT:
+                changed = nav_.stepBack(plies);
+                break;
+            case VK_RIGHT:
+                changed = nav_.stepForward(plies);
+                break;
+            case VK_HOME:
+                changed = nav_.goToStart(plies);
+                break;
+            default:
+                changed = nav_.goToLatest(plies);
+                break;
+            }
+
+            if (changed)
+            {
+                showNavigation(before);
+            }
         }
         else if (key == VK_ESCAPE)
         {
@@ -2811,7 +2866,9 @@ namespace chess_ui
 
     bool ChessApp::isInteractive() const
     {
-        return !isTerminal(game_.status()) && !(vsEngine_ && isEngineTurn());
+        // No new moves while an older position is shown.
+        return !isTerminal(game_.status()) && !(vsEngine_ && isEngineTurn()) &&
+               !isBrowsing();
     }
 
     bool ChessApp::isOwnPiece(chess::Square square) const
@@ -2847,6 +2904,11 @@ namespace chess_ui
         chess::Square to,
         std::optional<BoardPoint> dropPoint)
     {
+        if (!nav_.canPlayMove(livePlies()))
+        {
+            return false;
+        }
+
         const std::vector<chess::Move> candidates = movesBetween(from, to);
 
         if (candidates.empty())
@@ -2871,6 +2933,10 @@ namespace chess_ui
         const chess::Move &move,
         std::optional<BoardPoint> dropPoint)
     {
+        // Human moves only reach here on the latest position. An engine
+        // reply can arrive while an older position is shown: it is appended
+        // to the live game and the view stays where it is.
+        const bool browsing = isBrowsing();
         const chess::Position before = game_.position();
 
         if (!game_.makeMove(move))
@@ -2878,25 +2944,29 @@ namespace chess_ui
             return;
         }
 
-        selectedSquare_ = chess::NoSquare;
-        promotion_.reset();
+        if (!browsing)
+        {
+            selectedSquare_ = chess::NoSquare;
+            promotion_.reset();
 
-        startTransition(
-            before,
-            game_.position(),
-            dropPoint ? kDropDurationMs : kMoveDurationMs,
-            move.from,
-            dropPoint);
+            startTransition(
+                before,
+                game_.position(),
+                dropPoint ? kDropDurationMs : kMoveDurationMs,
+                move.from,
+                dropPoint);
+        }
 
         onGameChanged();
     }
 
     void ChessApp::newGame()
     {
-        const chess::Position before = game_.position();
+        const chess::Position before = shownGame().position();
 
         cancelEngine();
         cancelInteraction();
+        nav_.followLatest();
         game_.reset();
         startFen_ = game_.getFEN();
         gameOverDismissed_ = false;
@@ -2912,7 +2982,7 @@ namespace chess_ui
 
     void ChessApp::undoMove()
     {
-        const chess::Position before = game_.position();
+        const chess::Position before = shownGame().position();
 
         cancelEngine();
 
@@ -2920,6 +2990,9 @@ namespace chess_ui
         {
             return;
         }
+
+        // Undo always changes the live game, so show the latest position.
+        nav_.followLatest();
 
         // Against the engine take back the engine's reply as well, so it is
         // the human's turn again.
@@ -3014,7 +3087,7 @@ namespace chess_ui
             return;
         }
 
-        const chess::Position before = game_.position();
+        const chess::Position before = shownGame().position();
 
         cancelEngine();
 
@@ -3022,6 +3095,7 @@ namespace chess_ui
         {
             game_.loadFEN(toUtf8(text));
             startFen_ = game_.getFEN();
+            nav_.followLatest();
         }
         catch (const std::exception &error)
         {
@@ -3049,7 +3123,12 @@ namespace chess_ui
             SetWindowTextW(fenEdit_, fen.c_str());
         }
 
-        scrollMovesToEnd();
+        // While browsing keep the list where the user is looking.
+        if (!isBrowsing())
+        {
+            scrollMovesToEnd();
+        }
+
         overlayButtonHovered_ = false;
 
         if (window_ != nullptr)
@@ -3061,6 +3140,146 @@ namespace chess_ui
     }
 
     // --------------------------------------------------------------------
+    // Move navigation
+    // --------------------------------------------------------------------
+
+    int ChessApp::livePlies() const
+    {
+        return static_cast<int>(game_.history().size());
+    }
+
+    bool ChessApp::isBrowsing() const
+    {
+        return nav_.isBrowsing(livePlies());
+    }
+
+    const chess::Game &ChessApp::shownGame() const
+    {
+        return isBrowsing() ? viewGame_ : game_;
+    }
+
+    // Called after nav_ changed the shown ply; `before` is the position
+    // that was on the board.
+    void ChessApp::showNavigation(const chess::Position &before)
+    {
+        cancelInteraction();
+
+        if (isBrowsing())
+        {
+            viewGame_ = gameAtPly(startFen_, game_.history(), nav_.viewedPly(livePlies()));
+            scrollMoveIntoView(nav_.viewedMoveIndex(livePlies()));
+        }
+        else
+        {
+            scrollMovesToEnd();
+        }
+
+        overlayButtonHovered_ = false;
+        startTransition(before, shownGame().position(), kMoveDurationMs);
+
+        if (window_ != nullptr)
+        {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+    }
+
+    void ChessApp::returnToLatest()
+    {
+        if (!isBrowsing())
+        {
+            return;
+        }
+
+        const chess::Position before = shownGame().position();
+        nav_.followLatest();
+        showNavigation(before);
+    }
+
+    std::optional<int> ChessApp::moveIndexAt(int x, int y) const
+    {
+        const RectF &area = layout_.movesArea;
+
+        if (!contains(area, x, y))
+        {
+            return std::nullopt;
+        }
+
+        // Same geometry as drawMovesCard.
+        const float rowHeight = scalef(kMoveRowHeight);
+        const float pad = scalef(14.0f);
+        const float numberWidth = scalef(46.0f);
+        const float columnWidth = (area.Width - 2.0f * pad - numberWidth) / 2.0f;
+        const float whiteX = area.X + pad + numberWidth;
+
+        const float offset = static_cast<float>(y) - area.Y + moveScroll_;
+
+        if (offset < 0.0f || rowHeight <= 0.0f)
+        {
+            return std::nullopt;
+        }
+
+        const std::vector<MoveRow> rows = moveRows();
+        const std::size_t row = static_cast<std::size_t>(offset / rowHeight);
+
+        if (row >= rows.size())
+        {
+            return std::nullopt;
+        }
+
+        const float fx = static_cast<float>(x);
+        const float cellStart = whiteX - scalef(6.0f);
+        int index = -1;
+
+        if (fx >= cellStart && fx < cellStart + columnWidth)
+        {
+            index = rows[row].whiteIndex;
+        }
+        else if (fx >= cellStart + columnWidth)
+        {
+            index = rows[row].blackIndex;
+        }
+
+        if (index < 0)
+        {
+            return std::nullopt;
+        }
+
+        return index;
+    }
+
+    void ChessApp::scrollMoveIntoView(int moveIndex)
+    {
+        const float rowHeight = scalef(kMoveRowHeight);
+        const std::vector<MoveRow> rows = moveRows();
+        const float content = static_cast<float>(rows.size()) * rowHeight;
+        const float maxScroll = std::max(0.0f, content - layout_.movesArea.Height);
+
+        int rowIndex = 0;
+
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            if (rows[i].whiteIndex == moveIndex || rows[i].blackIndex == moveIndex)
+            {
+                rowIndex = static_cast<int>(i);
+                break;
+            }
+        }
+
+        const float top = static_cast<float>(rowIndex) * rowHeight;
+
+        if (top < moveScroll_)
+        {
+            moveScroll_ = top;
+        }
+        else if (top + rowHeight > moveScroll_ + layout_.movesArea.Height)
+        {
+            moveScroll_ = top + rowHeight - layout_.movesArea.Height;
+        }
+
+        moveScroll_ = std::clamp(moveScroll_, 0.0f, maxScroll);
+    }
+
+    // --------------------------------------------------------------------
     // Engine opponent
     // --------------------------------------------------------------------
 
@@ -3068,6 +3287,7 @@ namespace chess_ui
     {
         cancelEngine();
         cancelInteraction();
+        returnToLatest();
         engineNotice_.clear();
 
         // Human -> Basic search -> NNUE -> Human.
@@ -3505,6 +3725,23 @@ namespace chess_ui
 
     std::wstring ChessApp::statusTitle() const
     {
+        if (isBrowsing())
+        {
+            const int index = nav_.viewedMoveIndex(livePlies());
+
+            if (index < 0)
+            {
+                return L"Viewing start position";
+            }
+
+            const chess::MoveRecord &record =
+                game_.history()[static_cast<std::size_t>(index)];
+
+            return L"Viewing " + std::to_wstring(record.moveNumber) +
+                   (record.color == chess::Color::White ? L". " : L"... ") +
+                   toWide(record.san);
+        }
+
         switch (game_.status())
         {
         case chess::GameStatus::Ongoing:
@@ -3523,6 +3760,11 @@ namespace chess_ui
 
     std::wstring ChessApp::statusSubtitle() const
     {
+        if (isBrowsing())
+        {
+            return L"End or click last move to return";
+        }
+
         switch (game_.status())
         {
         case chess::GameStatus::Ongoing:

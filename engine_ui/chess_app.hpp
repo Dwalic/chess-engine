@@ -3,6 +3,7 @@
 #include "chess/game.hpp"
 
 #include "engine_process.hpp"
+#include "move_navigator.hpp"
 #include "gdiplus_include.hpp"
 
 #include <array>
@@ -288,6 +289,21 @@ namespace chess_ui
         void onGameChanged();
 
         // ----------------------------------------------------------------
+        // Move navigation (view only; see move_navigator.hpp)
+        // ----------------------------------------------------------------
+
+        // Clicking a move in the list or Left / Right / Home / End shows an
+        // older position. The live game_ is not changed; new moves on the
+        // board are only accepted on the latest position.
+        int livePlies() const;
+        bool isBrowsing() const;
+        const chess::Game &shownGame() const;
+        void showNavigation(const chess::Position &before);
+        void returnToLatest();
+        std::optional<int> moveIndexAt(int x, int y) const;
+        void scrollMoveIntoView(int moveIndex);
+
+        // ----------------------------------------------------------------
         // Playing against the basic_search UCI engine
         // ----------------------------------------------------------------
 
@@ -414,6 +430,11 @@ namespace chess_ui
         std::optional<std::string> engineResult_;
         unsigned engineResultGeneration_{0};
         std::string startFen_;
+
+        // Browsing state. viewGame_ is the live game replayed up to the
+        // shown ply and is only meaningful while isBrowsing() is true.
+        MoveNavigator nav_;
+        chess::Game viewGame_;
     };
 
 } // namespace chess_ui

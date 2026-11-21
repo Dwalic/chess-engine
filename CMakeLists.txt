@@ -205,6 +205,22 @@ add_dependencies(engine_play_tests basic_search)
 add_test(NAME chess_engine_play
     COMMAND engine_play_tests $<TARGET_FILE:basic_search>)
 
+# View-only move navigation used by the GUI's move list and arrow keys
+# (engine_ui/move_navigator.hpp, header only).
+add_executable(navigation_tests
+    tests/navigation_tests.cpp
+)
+
+target_include_directories(navigation_tests PRIVATE
+    engine_ui
+)
+
+target_link_libraries(navigation_tests PRIVATE
+    chess_engine_core
+)
+
+add_test(NAME chess_navigation COMMAND navigation_tests)
+
 # NNUE training data converter. Streams the Lichess eval DB from stdin:
 #   zstd -dc data/raw/lichess_db_eval.jsonl.zst | convert_lichess out.bin
 add_executable(convert_lichess
