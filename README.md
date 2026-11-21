@@ -39,6 +39,7 @@ A native Windows desktop application implemented using the Win32 API and GDI+, w
 - Game-over overlay.
 - New Game, Undo, Flip Board, and board colour themes (Green, Brown, Blue).
 - Copy FEN and Load FEN (press Enter in the FEN box to load).
+- Play against the basic search engine (`Opponent` button, see below).
 
 Keyboard shortcuts: `Ctrl+Z` undo, `Ctrl+N` new game, `F` flip board, `Esc` cancel selection.
 
@@ -147,6 +148,82 @@ cmake --build build
 .\build\chess_engine.exe
 ```
 
+### Basic search (UCI engine)
+
+A first, deliberately simple search lives in `search/`: the evaluation is
+`sum(pieceValue * squareWeight)` for White minus the same for Black (piece
+values P100 N320 B330 R500 Q900, king excluded; a 64-entry centre-heavy weight
+table, mirrored for Black), searched with negamax + alpha-beta and iterative
+deepening.
+
+The search runs on its own make/unmake board (`search/include/search/search_board.hpp`:
+mailbox + bitboards, no heap allocation per node, legality by pin/check tests)
+at roughly 9-10 million nodes per second on a desktop CPU. On top of plain
+alpha-beta it has MVV-LVA capture ordering, killer moves, a history heuristic,
+a transposition table (Zobrist keys), principal variation search, a quiescence
+search with delta pruning and repetition detection. Each of these can be
+switched off with `setoption` (`KillerMoves`, `HistoryHeuristic`,
+`TranspositionTable`, `PVS`, `Quiescence`, `DeltaPruning`,
+`RepetitionDetection`, all `true` by default; `Hash` sets the table size in MB).
+With all of them off it is exactly the original fixed-depth search (same
+moves, scores and node counts), which the tests check.
+
+`basic_search.exe` is a UCI engine, so it can be loaded into cutechess, Arena
+and other GUIs. It supports `uci`, `isready`, `ucinewgame`, `setoption`
+(see above), `position startpos|fen <fen> [moves ...]`, `stop`, `quit` and
+`go depth <n>`, `go movetime <ms>`, `go wtime .. btime .. winc .. binc ..
+movestogo ..` (about remaining/30 + 3/4 of the increment, never more than half
+the clock) and `go infinite`. A bare `go` searches to depth 4.
+
+```powershell
+cmake -S . -B cmake-build-search -G "MinGW Makefiles"
+cmake --build cmake-build-search
+.\cmake-build-search\basic_search.exe "position startpos; basic_go depth 3"
+```
+
+#### Playing against basic search in the app
+
+Build everything (the GUI target also builds `basic_search.exe` next to it),
+start the app and click **Opponent: Human** so it reads
+**Opponent: Basic search**:
+
+```powershell
+cmake -S . -B cmake-build-release -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake --build cmake-build-release
+.\cmake-build-release\chess_engine.exe
+```
+
+The engine plays the side at the top of the board: you are White by default;
+press **Flip board** (or `F`) to play Black and the engine moves first. It
+thinks for 1 second per move (`go movetime 1000`). The status card shows
+"engine thinking..." while it searches. **Undo** takes back your last move and
+the engine's reply; **New game** and **Load** (FEN) work as usual. Click the
+button again to go back to two human players. The app runs `basic_search.exe`
+from its own folder as a UCI engine (`uci`, `isready`, `ucinewgame`,
+`position fen <start> moves ...`, `go movetime`, reading `bestmove`), so the
+two executables must stay together.
+
+`engine_play_tests` (CTest `chess_engine_play`) drives the same UCI client
+without the window and checks every engine reply is legal. Human moves can be
+piped in:
+
+```powershell
+echo e2e4 g1f3 f1c4 | .\cmake-build-release\engine_play_tests.exe .\cmake-build-release\basic_search.exe --stdin
+```
+
+Run without arguments to type commands. Besides UCI it keeps a few console
+extras: `basic_go depth <n>` (also prints the SAN), `eval`, `d` (FEN), `help`.
+
+Match against Stockfish at its lowest strength with cutechess-cli (see
+`matches/`):
+
+```powershell
+cutechess-cli.exe -engine cmd=cmake-build-search\basic_search.exe name=BasicSearch proto=uci `
+  -engine cmd=tools\stockfish\stockfish.exe name=Stockfish_1320 proto=uci `
+    option.UCI_LimitStrength=true option.UCI_Elo=1320 `
+  -each tc=10+0.1 -games 2 -repeat -recover -pgnout matches\basic_vs_sf1320.pgn
+```
+
 ## Testing
 
 The project uses CTest.
@@ -164,6 +241,8 @@ Current test suites:
 | `chess_perft` | Move-generation correctness using standard perft positions |
 | `chess_game` | Game state, move execution, history, and game-ending conditions |
 | `chess_notation` | UCI and SAN notation functionality |
+| `chess_search` | Basic search: evaluation symmetry, mate in one, stalemate, UCI protocol, search board perft/hash checks, search feature switches |
+| `chess_engine_play` | Plays against `basic_search.exe` through the GUI's UCI client and checks every reply is legal |
 
 Perft tests currently cover:
 

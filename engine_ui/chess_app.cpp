@@ -33,6 +33,12 @@ namespace chess_ui
         constexpr UINT_PTR kCopiedTimer = 2;
         constexpr int kFenEditId = 1006;
 
+        // Posted by the engine worker thread when a search has finished.
+        constexpr UINT kEngineMoveMessage = WM_APP + 1;
+
+        // Thinking time per engine move in the GUI.
+        constexpr int kEngineMoveTimeMs = 1000;
+
         constexpr double kMoveDurationMs = 170.0;
         constexpr double kDropDurationMs = 110.0;
         constexpr double kSnapBackDurationMs = 150.0;
@@ -382,6 +388,9 @@ namespace chess_ui
         buttons_[static_cast<int>(ButtonId::Theme)] = {ButtonId::Theme, {}, false};
         buttons_[static_cast<int>(ButtonId::CopyFen)] = {ButtonId::CopyFen, {}, false};
         buttons_[static_cast<int>(ButtonId::LoadFen)] = {ButtonId::LoadFen, {}, false};
+        buttons_[static_cast<int>(ButtonId::Opponent)] = {ButtonId::Opponent, {}, false};
+
+        startFen_ = game_.getFEN();
 
         if (gdiplus_.ok())
         {
@@ -392,6 +401,9 @@ namespace chess_ui
 
     ChessApp::~ChessApp()
     {
+        cancelEngine();
+        engine_.shutdown();
+
         if (backDc_ != nullptr)
         {
             SelectObject(backDc_, backOldBitmap_);
@@ -984,7 +996,13 @@ namespace chess_ui
             }
             return 0;
 
+        case kEngineMoveMessage:
+            onEngineMove();
+            return 0;
+
         case WM_DESTROY:
+            cancelEngine();
+            engine_.shutdown();
             KillTimer(window_, kAnimationTimer);
             KillTimer(window_, kCopiedTimer);
             PostQuitMessage(0);
@@ -1067,14 +1085,15 @@ namespace chess_ui
         const float buttonHeight = scalef(kButtonHeight);
         const float buttonGap = scalef(8.0f);
         const float buttonWidth = (panelWidth - buttonGap) / 2.0f;
-        const float buttonsTop = layout.fenCard.Y - gap - (2.0f * buttonHeight + buttonGap);
+        const float opponentTop = layout.fenCard.Y - gap - (3.0f * buttonHeight + 2.0f * buttonGap);
+        const float buttonsTop = opponentTop + buttonHeight + buttonGap;
 
         const float movesTop = layout.statusCard.Y + layout.statusCard.Height + gap;
         layout.movesCard = RectF(
             px,
             movesTop,
             panelWidth,
-            std::max(scalef(80.0f), buttonsTop - gap - movesTop));
+            std::max(scalef(80.0f), opponentTop - gap - movesTop));
 
         const float headerHeight = scalef(kMovesHeaderHeight);
         layout.movesArea = RectF(
@@ -1088,6 +1107,7 @@ namespace chess_ui
             buttons_[static_cast<int>(id)].rect = rect;
         };
 
+        setButton(ButtonId::Opponent, RectF(px, opponentTop, panelWidth, buttonHeight));
         setButton(ButtonId::NewGame, RectF(px, buttonsTop, buttonWidth, buttonHeight));
         setButton(ButtonId::Undo, RectF(px + buttonWidth + buttonGap, buttonsTop, buttonWidth, buttonHeight));
         setButton(ButtonId::Flip, RectF(px, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
@@ -2129,7 +2149,7 @@ namespace chess_ui
         drawStatusCard(g);
         drawMovesCard(g);
 
-        for (const ButtonId id : {ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
+        for (const ButtonId id : {ButtonId::Opponent, ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
         {
             drawButton(g, buttons_[static_cast<int>(id)]);
         }
@@ -2372,6 +2392,9 @@ namespace chess_ui
         case ButtonId::LoadFen:
             label = L"Load";
             break;
+        case ButtonId::Opponent:
+            label = vsEngine_ ? L"Opponent: Basic search" : L"Opponent: Human";
+            break;
         default:
             break;
         }
@@ -2429,6 +2452,9 @@ namespace chess_ui
             break;
         case ButtonId::LoadFen:
             loadFenFromEdit();
+            break;
+        case ButtonId::Opponent:
+            toggleOpponent();
             break;
         default:
             break;
@@ -2781,7 +2807,7 @@ namespace chess_ui
 
     bool ChessApp::isInteractive() const
     {
-        return !isTerminal(game_.status());
+        return !isTerminal(game_.status()) && !(vsEngine_ && isEngineTurn());
     }
 
     bool ChessApp::isOwnPiece(chess::Square square) const
@@ -2865,9 +2891,16 @@ namespace chess_ui
     {
         const chess::Position before = game_.position();
 
+        cancelEngine();
         cancelInteraction();
         game_.reset();
+        startFen_ = game_.getFEN();
         gameOverDismissed_ = false;
+
+        if (engine_.running())
+        {
+            engine_.send("ucinewgame");
+        }
 
         startTransition(before, game_.position(), kResetDurationMs);
         onGameChanged();
@@ -2877,9 +2910,18 @@ namespace chess_ui
     {
         const chess::Position before = game_.position();
 
+        cancelEngine();
+
         if (!game_.undo())
         {
             return;
+        }
+
+        // Against the engine take back the engine's reply as well, so it is
+        // the human's turn again.
+        if (vsEngine_ && isEngineTurn() && game_.canUndo())
+        {
+            game_.undo();
         }
 
         cancelInteraction();
@@ -2891,10 +2933,13 @@ namespace chess_ui
 
     void ChessApp::flipBoard()
     {
+        // The engine plays the top side, so flipping swaps sides with it.
+        cancelEngine();
         cancelInteraction();
         flipped_ = !flipped_;
         boardCacheValid_ = false;
         InvalidateRect(window_, nullptr, FALSE);
+        maybeStartEngine();
     }
 
     void ChessApp::cycleTheme()
@@ -2967,9 +3012,12 @@ namespace chess_ui
 
         const chess::Position before = game_.position();
 
+        cancelEngine();
+
         try
         {
             game_.loadFEN(toUtf8(text));
+            startFen_ = game_.getFEN();
         }
         catch (const std::exception &error)
         {
@@ -3004,6 +3052,179 @@ namespace chess_ui
         {
             InvalidateRect(window_, nullptr, FALSE);
         }
+
+        maybeStartEngine();
+    }
+
+    // --------------------------------------------------------------------
+    // Engine opponent
+    // --------------------------------------------------------------------
+
+    void ChessApp::toggleOpponent()
+    {
+        cancelEngine();
+        cancelInteraction();
+
+        if (vsEngine_)
+        {
+            vsEngine_ = false;
+            InvalidateRect(window_, nullptr, FALSE);
+            return;
+        }
+
+        if (!engine_.running())
+        {
+            const std::wstring path = defaultEnginePath();
+            std::string error;
+
+            if (!engine_.start(path, error))
+            {
+                const std::wstring message =
+                    L"Could not start the basic_search engine:\n" + path +
+                    L"\n\n" + toWide(error) +
+                    L"\n\nBuild the basic_search target; it must be next to "
+                    L"chess_engine.exe.";
+                MessageBoxW(window_, message.c_str(), L"Engine not available",
+                            MB_OK | MB_ICONERROR);
+                return;
+            }
+
+            engine_.send("ucinewgame");
+        }
+
+        vsEngine_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        maybeStartEngine();
+    }
+
+    chess::Color ChessApp::engineColor() const
+    {
+        return flipped_ ? chess::Color::White : chess::Color::Black;
+    }
+
+    bool ChessApp::isEngineTurn() const
+    {
+        return game_.sideToMove() == engineColor();
+    }
+
+    std::string ChessApp::enginePositionCommand() const
+    {
+        std::string command = "position fen " + startFen_;
+
+        if (!game_.history().empty())
+        {
+            command += " moves";
+
+            for (const chess::MoveRecord &record : game_.history())
+            {
+                command += " " + chess::moveToUci(record.move);
+            }
+        }
+
+        return command;
+    }
+
+    void ChessApp::maybeStartEngine()
+    {
+        if (!vsEngine_ || engineThinking_ || !engine_.running() ||
+            isTerminal(game_.status()) || !isEngineTurn())
+        {
+            return;
+        }
+
+        if (engineThread_.joinable())
+        {
+            engineThread_.join();
+        }
+
+        const unsigned generation = engineGeneration_;
+        const std::string position = enginePositionCommand();
+        const HWND window = window_;
+
+        engineThinking_ = true;
+        engineThread_ = std::thread([this, generation, position, window]
+        {
+            const std::string move = engine_.bestMove(
+                position, "go movetime " + std::to_string(kEngineMoveTimeMs));
+
+            {
+                std::lock_guard<std::mutex> lock(engineMutex_);
+                engineResult_ = move;
+                engineResultGeneration_ = generation;
+            }
+
+            PostMessageW(window, kEngineMoveMessage, 0, 0);
+        });
+
+        invalidatePanel();
+    }
+
+    void ChessApp::cancelEngine()
+    {
+        if (engineThinking_)
+        {
+            ++engineGeneration_;
+            engine_.send("stop");
+        }
+
+        if (engineThread_.joinable())
+        {
+            engineThread_.join();
+        }
+
+        engineThinking_ = false;
+
+        std::lock_guard<std::mutex> lock(engineMutex_);
+        engineResult_.reset();
+    }
+
+    void ChessApp::onEngineMove()
+    {
+        std::optional<std::string> result;
+        unsigned generation = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            result.swap(engineResult_);
+            generation = engineResultGeneration_;
+        }
+
+        if (!result)
+        {
+            return; // Already handled or cancelled.
+        }
+
+        if (engineThread_.joinable())
+        {
+            engineThread_.join();
+        }
+
+        engineThinking_ = false;
+
+        if (generation != engineGeneration_ || !vsEngine_)
+        {
+            maybeStartEngine();
+            return;
+        }
+
+        const std::optional<chess::Move> move =
+            result->empty() ? std::nullopt
+                            : chess::parseUciMove(game_.position(), *result);
+
+        if (!move || !game_.isLegalMove(*move))
+        {
+            vsEngine_ = false;
+            engine_.shutdown();
+            const std::wstring message =
+                L"basic_search did not return a legal move (got \"" +
+                toWide(*result) + L"\"). Switched back to a human opponent.";
+            MessageBoxW(window_, message.c_str(), L"Engine error",
+                        MB_OK | MB_ICONWARNING);
+            InvalidateRect(window_, nullptr, FALSE);
+            return;
+        }
+
+        playMove(*move, std::nullopt);
     }
 
     // --------------------------------------------------------------------
@@ -3252,10 +3473,25 @@ namespace chess_ui
         switch (game_.status())
         {
         case chess::GameStatus::Ongoing:
-            return L"Move " + std::to_wstring(game_.position().fullmoveNumber());
-
         case chess::GameStatus::Check:
-            return L"Check!";
+        {
+            std::wstring text = game_.status() == chess::GameStatus::Check
+                                    ? std::wstring(L"Check!")
+                                    : L"Move " + std::to_wstring(game_.position().fullmoveNumber());
+
+            if (engineThinking_)
+            {
+                text += L" · engine thinking...";
+            }
+            else if (vsEngine_)
+            {
+                text += engineColor() == chess::Color::Black
+                            ? L" · you play White"
+                            : L" · you play Black";
+            }
+
+            return text;
+        }
 
         case chess::GameStatus::Checkmate:
             return game_.result() == chess::GameResult::WhiteWin

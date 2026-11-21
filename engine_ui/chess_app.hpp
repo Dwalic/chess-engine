@@ -2,13 +2,16 @@
 
 #include "chess/game.hpp"
 
+#include "engine_process.hpp"
 #include "gdiplus_include.hpp"
 
 #include <array>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace chess_ui
@@ -66,6 +69,7 @@ namespace chess_ui
             Theme,
             CopyFen,
             LoadFen,
+            Opponent,
             Count
         };
 
@@ -284,6 +288,21 @@ namespace chess_ui
         void onGameChanged();
 
         // ----------------------------------------------------------------
+        // Playing against the basic_search UCI engine
+        // ----------------------------------------------------------------
+
+        // The engine plays the side at the top of the board (Black unless
+        // the board is flipped). The search runs on a worker thread; the
+        // result comes back to the UI thread as kEngineMoveMessage.
+        void toggleOpponent();
+        chess::Color engineColor() const;
+        bool isEngineTurn() const;
+        void maybeStartEngine();
+        void cancelEngine();
+        void onEngineMove();
+        std::string enginePositionCommand() const;
+
+        // ----------------------------------------------------------------
         // Animation
         // ----------------------------------------------------------------
 
@@ -375,6 +394,18 @@ namespace chess_ui
         std::size_t themeIndex_{0};
         float moveScroll_{0.0f};
         double dpiScale_{1.0};
+
+        // Engine opponent state. engineGeneration_ is bumped whenever the
+        // game changes under a running search so a stale answer is dropped.
+        EngineProcess engine_;
+        bool vsEngine_{false};
+        bool engineThinking_{false};
+        unsigned engineGeneration_{0};
+        std::thread engineThread_;
+        std::mutex engineMutex_;
+        std::optional<std::string> engineResult_;
+        unsigned engineResultGeneration_{0};
+        std::string startFen_;
     };
 
 } // namespace chess_ui

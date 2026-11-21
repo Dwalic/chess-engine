@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 namespace chess
@@ -22,6 +23,8 @@ namespace chess
     public:
         Position();
 
+        // The square accessors are defined inline below: the search calls
+        // them for every square of every evaluated position.
         Piece pieceAt(Square square) const;
         Color sideToMove() const;
 
@@ -50,5 +53,35 @@ namespace chess
         std::uint16_t halfmoveClock_{0};
         std::uint16_t fullmoveNumber_{1};
     };
+
+    inline Piece Position::pieceAt(Square square) const
+    {
+        if (!isValidSquare(square))
+        {
+            throw std::out_of_range("Invalid chess square");
+        }
+
+        return board_[square];
+    }
+
+    inline Color Position::sideToMove() const
+    {
+        return sideToMove_;
+    }
+
+    inline void Position::setPiece(Square square, Piece piece)
+    {
+        if (!isValidSquare(square))
+        {
+            throw std::out_of_range("Invalid chess square");
+        }
+
+        board_[square] = piece;
+    }
+
+    inline void Position::setSideToMove(Color color)
+    {
+        sideToMove_ = color;
+    }
 
 }

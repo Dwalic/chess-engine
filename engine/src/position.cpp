@@ -9,36 +9,6 @@ namespace chess
 
     Position::Position() = default;
 
-    Piece Position::pieceAt(Square square) const
-    {
-        if (!isValidSquare(square))
-        {
-            throw std::out_of_range("Invalid chess square");
-        }
-
-        return board_[square];
-    }
-
-    Color Position::sideToMove() const
-    {
-        return sideToMove_;
-    }
-
-    void Position::setPiece(Square square, Piece piece)
-    {
-        if (!isValidSquare(square))
-        {
-            throw std::out_of_range("Invalid chess square");
-        }
-
-        board_[square] = piece;
-    }
-
-    void Position::setSideToMove(Color color)
-    {
-        sideToMove_ = color;
-    }
-
     Position Position::startingPosition()
     {
         Position position;

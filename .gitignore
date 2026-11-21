@@ -50,3 +50,7 @@ logs/*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Downloaded third-party tools (Stockfish, cutechess) used for matches
+tools/stockfish/
+tools/cutechess/

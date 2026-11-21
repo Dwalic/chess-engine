@@ -33,14 +33,47 @@ target_include_directories(chess_engine_core PUBLIC
     engine/include
 )
 
+# Basic search: piece-value * square-weight evaluation with fixed-depth
+# negamax + alpha-beta, plus its UCI front end. Depends only on the engine
+# core (and threads, for searching while still reading "stop"/"isready").
+add_library(chess_search
+    search/src/basic_search.cpp
+    search/src/uci.cpp
+)
+
+find_package(Threads REQUIRED)
+
+target_include_directories(chess_search PUBLIC
+    search/include
+)
+
+target_link_libraries(chess_search PUBLIC
+    chess_engine_core
+    Threads::Threads
+)
+
+# Console front end for the basic search ("basic_go depth 3" etc.)
+add_executable(basic_search
+    search/src/basic_search_main.cpp
+)
+
+target_link_libraries(basic_search PRIVATE
+    chess_search
+)
+
 # Engine executable (native Win32 GUI rendered with GDI+)
 enable_language(RC)
 
 add_executable(chess_engine WIN32
     engine_ui/main.cpp
     engine_ui/chess_app.cpp
+    engine_ui/engine_process.cpp
     engine_ui/resources.rc
 )
+
+# The GUI can play against basic_search.exe (Opponent button), which it runs
+# as a UCI engine from its own directory, so build the engine with it.
+add_dependencies(chess_engine basic_search)
 
 # engine_ui/ is on the include path so resources.rc can find resource.h and
 # the embedded piece images under engine_ui/assets/.
@@ -107,3 +140,40 @@ target_link_libraries(notation_tests PRIVATE
 )
 
 add_test(NAME chess_notation COMMAND notation_tests)
+
+add_executable(search_tests
+    tests/search_tests.cpp
+)
+
+target_link_libraries(search_tests PRIVATE
+    chess_search
+)
+
+add_test(NAME chess_search COMMAND search_tests)
+
+# Plays a few moves against basic_search.exe through the same UCI process
+# client the GUI uses (engine_ui/engine_process.cpp) and checks that every
+# engine reply is legal.
+add_executable(engine_play_tests
+    tests/engine_play_tests.cpp
+    engine_ui/engine_process.cpp
+)
+
+target_include_directories(engine_play_tests PRIVATE
+    engine_ui
+)
+
+target_link_libraries(engine_play_tests PRIVATE
+    chess_engine_core
+)
+
+target_compile_definitions(engine_play_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+)
+
+add_dependencies(engine_play_tests basic_search)
+
+add_test(NAME chess_engine_play
+    COMMAND engine_play_tests $<TARGET_FILE:basic_search>)

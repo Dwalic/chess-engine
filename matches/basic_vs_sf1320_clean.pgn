@@ -1,0 +1,30 @@
+[Date "2026.11.21"]
+[White "BasicSearch"]
+[Black "Stockfish_1320"]
+[Result "1-0"]
+[PlyCount "71"]
+[TimeControl "10+0.1"]
+[Termination "White mates"]
+
+1. e3 e5 2. Qg4 d5 3. Qf3 Nc6 4. Bb5 Nf6 5. Bxc6+ Ke7 6. Bb5 a6 7. Ba4 e4 8.
+Qf4 h6 9. Qe5+ Be6 10. Nc3 c5 11. Bb3 b5 12. a4 b4 13. Nxd5+ Qxd5 14. Bxd5 Ra7
+15. Bxe6 Ra8 16. Bd5+ Kd8 17. Bxa8 Nd7 18. Qxe4 f6 19. Bb7 h5 20. Bxa6 f5 21.
+Qxf5 Rh6 22. Bb5 Rc6 23. Bxc6 Nb8 24. Qxf8+ Kc7 25. Bd5 Kd7 26. Qxb8 g6 27. Qe5
+g5 28. Qxg5 b3 29. cxb3 Kc8 30. Qxh5 Kd8 31. Be4 c4 32. Qd5+ Kc7 33. bxc4 Kc8
+34. Ra3 Kc7 35. Rd3 Kb8 36. Qb7# 1-0
+
+[Date "2026.11.21"]
+[White "Stockfish_1320"]
+[Black "BasicSearch"]
+[Result "1/2-1/2"]
+[PlyCount "83"]
+[TimeControl "10+0.1"]
+[Termination "Draw by 3-fold repetition"]
+
+1. c4 e6 2. d4 Qf6 3. g3 Bb4+ 4. Bd2 Nc6 5. Bxb4 Nxb4 6. Bg2 Qg5 7. Nc3 a5 8.
+Nf3 Qf6 9. Nb5 Kd8 10. a3 Na6 11. O-O Qf5 12. Qa4 Nb8 13. Rac1 Nf6 14. Ne5 Rf8
+15. Rfd1 Ne4 16. f3 Nf6 17. e4 Qg5 18. f4 Qh6 19. d5 exd5 20. Nxc7 Kxc7 21.
+cxd5+ Kd8 22. Qb5 d6 23. Rxc8+ Kxc8 24. Rc1+ Nc6 25. Rxc6+ bxc6 26. Qxc6+ Kb8
+27. Qxd6+ Kb7 28. Qc5 Rfc8 29. Nc6 Qh5 30. Qb5+ Kc7 31. d6+ Kxd6 32. e5+ Kc7
+33. Qd3 Ng4 34. Ne7 Qxh2+ 35. Kf1 Rd8 36. Qc4+ Kd7 37. Qc6+ Kxe7 38. Qc5+ Ke6
+39. Qc4+ Ke7 40. Qc5+ Ke6 41. Qc6+ Ke7 42. Qc5+ 1/2-1/2
