@@ -79,7 +79,9 @@ The **Opponent** button (above New game) cycles:
 
 The engine plays the side at the top of the board. You are White by
 default; press **Flip board** to play Black (the engine then moves first).
-It thinks 1 second per move. **Undo** takes back your move and its reply.
+It thinks 1 second per move by default; the **Think** button next to the
+opponent button cycles 1, 2, 5, 10 and 30 s (used from the next engine move).
+**Undo** takes back your move and its reply.
 
 ### Move navigation
 

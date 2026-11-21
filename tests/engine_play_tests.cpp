@@ -11,6 +11,7 @@
 //   echo e2e4 g1f3 f1c4 | engine_play_tests basic_search.exe --stdin
 
 #include "engine_process.hpp"
+#include "think_time.hpp"
 
 #include "chess/game.hpp"
 #include "chess/notation.hpp"
@@ -55,7 +56,7 @@ namespace
                     chess::Game &game)
     {
         const std::string reply =
-            engine.bestMove(positionCommand(startFen, game), "go movetime 200");
+            engine.bestMove(positionCommand(startFen, game), chess_ui::goMoveTimeCommand(200));
 
         require(!reply.empty(), "engine returned no move");
 
@@ -88,6 +89,36 @@ namespace
         std::cout << "  human:  " << chess::moveToUci(*move) << " (" << san << ")\n";
     }
 
+    // The GUI's Think button: presets, default and the go command it sends.
+    void checkThinkTime()
+    {
+        using namespace chess_ui;
+
+        require(kDefaultThinkTimeMs == 1000, "default think time is not 1000 ms");
+        require(goMoveTimeCommand(kDefaultThinkTimeMs) == "go movetime 1000",
+                "default go command is not \"go movetime 1000\"");
+        require(goMoveTimeCommand(5000) == "go movetime 5000", "go command for 5000 ms");
+
+        int ms = kDefaultThinkTimeMs;
+        std::vector<int> seen;
+
+        for (std::size_t i = 0; i < kThinkTimePresetsMs.size(); ++i)
+        {
+            seen.push_back(ms);
+            ms = nextThinkTimeMs(ms);
+        }
+
+        require(seen == std::vector<int>{1000, 2000, 5000, 10000, 30000},
+                "think time presets do not cycle 1s 2s 5s 10s 30s");
+        require(ms == kDefaultThinkTimeMs, "think time does not wrap back to 1s");
+        require(nextThinkTimeMs(1234) == kThinkTimePresetsMs[0],
+                "unknown think time does not reset to the first preset");
+        require(thinkTimeLabel(1000) == L"Think: 1s", "label for 1000 ms");
+        require(thinkTimeLabel(30000) == L"Think: 30s", "label for 30000 ms");
+
+        std::cout << "think time presets ok\n";
+    }
+
     bool over(const chess::Game &game)
     {
         const chess::GameStatus status = game.status();
@@ -107,6 +138,8 @@ int main(int argc, char **argv)
 
     try
     {
+        checkThinkTime();
+
         const std::string pathUtf8 = argv[1];
         const std::wstring path(pathUtf8.begin(), pathUtf8.end());
         const bool fromStdin = argc > 2 && std::string(argv[2]) == "--stdin";

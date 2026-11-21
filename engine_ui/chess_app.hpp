@@ -4,6 +4,7 @@
 
 #include "engine_process.hpp"
 #include "move_navigator.hpp"
+#include "think_time.hpp"
 #include "gdiplus_include.hpp"
 
 #include <array>
@@ -71,6 +72,7 @@ namespace chess_ui
             CopyFen,
             LoadFen,
             Opponent,
+            ThinkTime,
             Count
         };
 
@@ -311,6 +313,7 @@ namespace chess_ui
         // the board is flipped). The search runs on a worker thread; the
         // result comes back to the UI thread as kEngineMoveMessage.
         void toggleOpponent();
+        void cycleThinkTime();
         bool startEngine(bool withNnue);
         chess::Color engineColor() const;
         bool isEngineTurn() const;
@@ -424,6 +427,9 @@ namespace chess_ui
         bool engineNnue_{false};
         std::wstring engineNotice_;
         bool engineThinking_{false};
+        // Thinking time per engine move, picked with the Think button. Read
+        // when a search starts, so a change applies from the next move.
+        int engineMoveTimeMs_{kDefaultThinkTimeMs};
         unsigned engineGeneration_{0};
         std::thread engineThread_;
         std::mutex engineMutex_;

@@ -36,9 +36,6 @@ namespace chess_ui
         // Posted by the engine worker thread when a search has finished.
         constexpr UINT kEngineMoveMessage = WM_APP + 1;
 
-        // Thinking time per engine move in the GUI.
-        constexpr int kEngineMoveTimeMs = 1000;
-
         constexpr double kMoveDurationMs = 170.0;
         constexpr double kDropDurationMs = 110.0;
         constexpr double kSnapBackDurationMs = 150.0;
@@ -389,6 +386,7 @@ namespace chess_ui
         buttons_[static_cast<int>(ButtonId::CopyFen)] = {ButtonId::CopyFen, {}, false};
         buttons_[static_cast<int>(ButtonId::LoadFen)] = {ButtonId::LoadFen, {}, false};
         buttons_[static_cast<int>(ButtonId::Opponent)] = {ButtonId::Opponent, {}, false};
+        buttons_[static_cast<int>(ButtonId::ThinkTime)] = {ButtonId::ThinkTime, {}, false};
 
         startFen_ = game_.getFEN();
 
@@ -1107,7 +1105,10 @@ namespace chess_ui
             buttons_[static_cast<int>(id)].rect = rect;
         };
 
-        setButton(ButtonId::Opponent, RectF(px, opponentTop, panelWidth, buttonHeight));
+        // The opponent row is shared with the narrower Think button on the right.
+        const float thinkWidth = scalef(104.0f);
+        setButton(ButtonId::Opponent, RectF(px, opponentTop, panelWidth - thinkWidth - buttonGap, buttonHeight));
+        setButton(ButtonId::ThinkTime, RectF(px + panelWidth - thinkWidth, opponentTop, thinkWidth, buttonHeight));
         setButton(ButtonId::NewGame, RectF(px, buttonsTop, buttonWidth, buttonHeight));
         setButton(ButtonId::Undo, RectF(px + buttonWidth + buttonGap, buttonsTop, buttonWidth, buttonHeight));
         setButton(ButtonId::Flip, RectF(px, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
@@ -2151,7 +2152,7 @@ namespace chess_ui
         drawStatusCard(g);
         drawMovesCard(g);
 
-        for (const ButtonId id : {ButtonId::Opponent, ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
+        for (const ButtonId id : {ButtonId::Opponent, ButtonId::ThinkTime, ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
         {
             drawButton(g, buttons_[static_cast<int>(id)]);
         }
@@ -2405,6 +2406,9 @@ namespace chess_ui
                     : engineNnue_ ? L"Opponent: NNUE"
                                   : L"Opponent: Basic search";
             break;
+        case ButtonId::ThinkTime:
+            label = thinkTimeLabel(engineMoveTimeMs_);
+            break;
         default:
             break;
         }
@@ -2465,6 +2469,9 @@ namespace chess_ui
             break;
         case ButtonId::Opponent:
             toggleOpponent();
+            break;
+        case ButtonId::ThinkTime:
+            cycleThinkTime();
             break;
         default:
             break;
@@ -3315,6 +3322,15 @@ namespace chess_ui
         maybeStartEngine();
     }
 
+    void ChessApp::cycleThinkTime()
+    {
+        // Only changes the value: it never starts or stops a search and
+        // leaves the browsed position alone. A search already running keeps
+        // its old time; the new one is used from the next engine move.
+        engineMoveTimeMs_ = nextThinkTimeMs(engineMoveTimeMs_);
+        invalidatePanel();
+    }
+
     bool ChessApp::startEngine(bool withNnue)
     {
         // A fresh process for every engine mode, so a net loaded for the
@@ -3411,13 +3427,13 @@ namespace chess_ui
 
         const unsigned generation = engineGeneration_;
         const std::string position = enginePositionCommand();
+        const std::string go = goMoveTimeCommand(engineMoveTimeMs_);
         const HWND window = window_;
 
         engineThinking_ = true;
-        engineThread_ = std::thread([this, generation, position, window]
+        engineThread_ = std::thread([this, generation, position, go, window]
         {
-            const std::string move = engine_.bestMove(
-                position, "go movetime " + std::to_string(kEngineMoveTimeMs));
+            const std::string move = engine_.bestMove(position, go);
 
             {
                 std::lock_guard<std::mutex> lock(engineMutex_);
