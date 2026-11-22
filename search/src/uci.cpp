@@ -2,6 +2,8 @@
 
 #include "chess/notation.hpp"
 #include "nnue/nnue.hpp"
+#include "search/move_classifier.hpp"
+#include "search/opening_book.hpp"
 #include "search/search_board.hpp"
 
 #include <algorithm>
@@ -111,6 +113,16 @@ namespace search
     {
         // Allocate the hash table now rather than inside the first search.
         setHashSizeMb(DefaultHashMb);
+        reseedVariety();
+    }
+
+    void UciEngine::reseedVariety()
+    {
+        varietyRng_.seed(
+            moveVarietySeed_ != 0
+                ? moveVarietySeed_
+                : static_cast<std::uint64_t>(
+                      std::chrono::system_clock::now().time_since_epoch().count()));
     }
 
     UciEngine::~UciEngine()
@@ -236,6 +248,14 @@ namespace search
             check("CheckExtension", options.checkExtension);
             // NNUE network file. Empty = piece-square evaluation (default).
             send("option name EvalFile type string default <empty>");
+            // Classify the last move of every "position" command (GUI-style
+            // game review). Off by default: no extra work at all.
+            send("option name MoveClassifiers type check default false");
+            // Random pick among the moves within N cp of the best one
+            // (0 = off, the default). Seed 0 = from the clock.
+            send("option name MoveVarietyCp type spin default 0 min 0 max " +
+                 std::to_string(MaxMoveVarietyCp));
+            send("option name MoveVarietySeed type spin default 0 min 0 max 2147483647");
             send("uciok");
         }
         else if (command == "ucinewgame")
@@ -243,6 +263,7 @@ namespace search
             position_ = chess::Position::startingPosition();
             history_.clear();
             clearSearchState();
+            reseedVariety();
         }
         else if (command == "setoption")
         {
@@ -354,6 +375,41 @@ namespace search
             return;
         }
 
+        if (lower == "moveclassifiers")
+        {
+            moveClassifiers_ = on;
+            return;
+        }
+
+        if (lower == "movevarietycp" || lower == "movevarietyseed")
+        {
+            long long number = 0;
+
+            try
+            {
+                number = std::stoll(value);
+            }
+            catch (const std::exception &)
+            {
+                send("info string error: bad " + name + " value " + value);
+                return;
+            }
+
+            if (lower == "movevarietycp")
+            {
+                moveVarietyCp_ = static_cast<int>(
+                    std::clamp<long long>(number, 0, MaxMoveVarietyCp));
+            }
+            else
+            {
+                moveVarietySeed_ = static_cast<std::uint64_t>(
+                    std::clamp<long long>(number, 0, 2147483647));
+                reseedVariety();
+            }
+
+            return;
+        }
+
         if (lower == "hash")
         {
             try
@@ -444,6 +500,14 @@ namespace search
 
         std::vector<chess::Position> history;
 
+        // The last move and what came before it, for MoveClassifiers.
+        std::optional<chess::Move> lastMove;
+        chess::Position lastBefore;
+        std::vector<chess::Position> lastHistory;
+        // Start position and all moves, for the opening book check.
+        const chess::Position start = next;
+        std::vector<chess::Move> moves;
+
         if (token == "moves")
         {
             while (in >> token)
@@ -454,6 +518,14 @@ namespace search
                 {
                     send("info string error: illegal move " + token);
                     return;
+                }
+
+                if (moveClassifiers_)
+                {
+                    lastMove = *move;
+                    lastBefore = next;
+                    lastHistory = history;
+                    moves.push_back(*move);
                 }
 
                 history.push_back(next);
@@ -470,6 +542,26 @@ namespace search
 
         position_ = next;
         history_ = std::move(history);
+
+        if (moveClassifiers_ && lastMove)
+        {
+            // Opening book first: a book move is labelled "book" without a
+            // search. The last matched opening is appended to the line.
+            const BookTrace book = traceBook(start, moves);
+            AnalyzeLimits limits;
+            limits.book = !moves.empty() && book.moveInBook.back();
+
+            const MoveAnalysis analysis =
+                analyzeMove(lastBefore, *lastMove, lastHistory, limits);
+            std::string line = "info string classify " + describeAnalysis(*lastMove, analysis);
+
+            if (book.lastOpening != nullptr)
+            {
+                line += " opening " + openingText(book.lastOpening);
+            }
+
+            send(line);
+        }
     }
 
     void UciEngine::handleGo(std::istringstream &in)
@@ -568,6 +660,12 @@ namespace search
             limits.maxDepth = DefaultGoDepth;
         }
 
+        if (moveVarietyCp_ > 0)
+        {
+            limits.varietyCp = moveVarietyCp_;
+            limits.varietyRng = &varietyRng_;
+        }
+
         stop_ = false;
         infinite_ = infinite;
 
@@ -583,6 +681,15 @@ namespace search
                 if (!result.hasMove)
                 {
                     send(infoLine(0, result, start));
+                }
+
+                if (result.varietyCandidates > 0)
+                {
+                    send("info string variety cp " +
+                         std::to_string(limits.varietyCp) + " candidates " +
+                         std::to_string(result.varietyCandidates) + " best " +
+                         chess::moveToUci(result.trueBestMove) + " picked " +
+                         chess::moveToUci(result.bestMove));
                 }
 
                 // "go infinite": the bestmove may only be sent after stop.

@@ -5,10 +5,17 @@
 #include "engine_process.hpp"
 #include "move_navigator.hpp"
 #include "think_time.hpp"
+#include "move_variety.hpp"
 #include "gdiplus_include.hpp"
 
+#include "search/move_classifier.hpp"
+#include "search/opening_book.hpp"
+
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -73,6 +80,8 @@ namespace chess_ui
             LoadFen,
             Opponent,
             ThinkTime,
+            Classify,
+            Variety,
             Count
         };
 
@@ -91,6 +100,8 @@ namespace chess_ui
             Gdiplus::RectF panel;
             Gdiplus::RectF statusCard;
             Gdiplus::RectF movesCard;
+            // Opening name strip between the moves header and the list.
+            Gdiplus::RectF openingStrip;
             Gdiplus::RectF movesArea;
             Gdiplus::RectF fenCard;
             Gdiplus::RectF fenBox;
@@ -277,9 +288,12 @@ namespace chess_ui
             chess::Square from,
             chess::Square to,
             std::optional<BoardPoint> dropPoint);
+        // humanMove: played on the board by a player (not the engine), so
+        // it is classified when the Classify toggle is on.
         void playMove(
             const chess::Move &move,
-            std::optional<BoardPoint> dropPoint);
+            std::optional<BoardPoint> dropPoint,
+            bool humanMove = true);
 
         void newGame();
         void undoMove();
@@ -314,6 +328,7 @@ namespace chess_ui
         // result comes back to the UI thread as kEngineMoveMessage.
         void toggleOpponent();
         void cycleThinkTime();
+        void cycleVariety();
         bool startEngine(bool withNnue);
         chess::Color engineColor() const;
         bool isEngineTurn() const;
@@ -321,6 +336,53 @@ namespace chess_ui
         void cancelEngine();
         void onEngineMove();
         std::string enginePositionCommand() const;
+
+        // ----------------------------------------------------------------
+        // Move classifier for human moves ("Classify" button, default off)
+        // ----------------------------------------------------------------
+
+        // Each human move is analysed on a worker thread with
+        // search::analyzeMove (1-2 fixed-depth basic_search searches, in
+        // process; see search/include/search/move_classifier.hpp). The
+        // result comes back as kClassifyDoneMessage and is drawn as a
+        // chess.com style badge on the destination square and next to the
+        // move in the list. Off = no thread, no searches, nothing drawn.
+        struct ClassifyJob
+        {
+            unsigned generation{0};
+            int ply{0}; // index of the move in game_.history()
+            chess::Position before;
+            chess::Move move;
+            std::vector<chess::Position> history;
+            // Every move of the game up to and including `move`, so a
+            // result is only used while the game still has this line.
+            std::vector<chess::Move> line;
+        };
+
+        struct ClassifyDone
+        {
+            unsigned generation{0};
+            int ply{0};
+            std::vector<chess::Move> line;
+            bool ok{false};
+            search::MoveClass cls{search::MoveClass::Best};
+        };
+
+        void toggleClassifiers();
+        void queueClassification(int ply, const chess::Position &before, const chess::Move &move);
+        void cancelClassifications();
+        void stopClassifier();
+        void classifierLoop();
+        void onClassificationDone();
+        void trimClassifications();
+        std::optional<search::MoveClass> classificationAt(int ply) const;
+        // Opening book state of `game` (startFen_ + its moves), recomputed
+        // from the move list so undo / new game / browsing stay correct.
+        search::BookTrace bookTrace(const chess::Game &game) const;
+        void drawOpeningStrip(Gdiplus::Graphics &g);
+        void drawClassificationIcons(Gdiplus::Graphics &g);
+        void drawClassBadge(Gdiplus::Graphics &g, float cx, float cy, float radius,
+                            search::MoveClass cls) const;
 
         // ----------------------------------------------------------------
         // Animation
@@ -430,14 +492,21 @@ namespace chess_ui
         // Thinking time per engine move, picked with the Think button. Read
         // when a search starts, so a change applies from the next move.
         int engineMoveTimeMs_{kDefaultThinkTimeMs};
+        // Move variety (Variety button, Off / 5 / 10 cp, default Off): the
+        // engine picks randomly among its moves within this many cp of the
+        // best one. Sent as MoveVarietyCp before the next engine move only
+        // when it differs from engineVarietySent_ (what the current engine
+        // process has; a fresh process starts at 0), so Off sends nothing.
+        int engineVarietyCp_{kDefaultVarietyCp};
+        int engineVarietySent_{0};
         unsigned engineGeneration_{0};
         std::thread engineThread_;
         std::mutex engineMutex_;
         std::optional<std::string> engineResult_;
         std::optional<SearchInfo> engineResultInfo_;
         unsigned engineResultGeneration_{0};
-        // Depth and nodes of the engine's last move, shown in the move list
-        // header. Cleared on new game, undo, FEN load and opponent change.
+        // Depth, nodes and eval (white view) of the engine's last move, shown
+        // in the move list header. Cleared on new game, undo, FEN load and opponent change.
         std::optional<SearchInfo> lastSearch_;
         std::string startFen_;
 
@@ -445,6 +514,22 @@ namespace chess_ui
         // shown ply and is only meaningful while isBrowsing() is true.
         MoveNavigator nav_;
         chess::Game viewGame_;
+
+        // Move classifier state. classifications_[i] is the label of the
+        // move game_.history()[i] (nullopt: engine move, not analysed yet or
+        // classifier off). classifyGeneration_ is bumped on new game, FEN
+        // load and toggling off so stale results are dropped; results are
+        // also checked against the game still having the same moves (undo).
+        bool classifyMoves_{search::kMoveClassifiersDefault};
+        std::vector<std::optional<search::MoveClass>> classifications_;
+        unsigned classifyGeneration_{0};
+        std::thread classifyThread_;
+        std::mutex classifyMutex_;
+        std::condition_variable classifyWake_;
+        std::deque<ClassifyJob> classifyQueue_;
+        std::vector<ClassifyDone> classifyDone_;
+        std::atomic<bool> classifyAbort_{false};
+        bool classifyQuit_{false};
     };
 
 } // namespace chess_ui

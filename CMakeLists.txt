@@ -68,6 +68,8 @@ endif()
 # core (and threads, for searching while still reading "stop"/"isready").
 add_library(chess_search
     search/src/basic_search.cpp
+    search/src/move_classifier.cpp
+    search/src/opening_book.cpp
     search/src/uci.cpp
 )
 
@@ -112,8 +114,12 @@ target_include_directories(chess_engine PRIVATE
     engine_ui
 )
 
+# chess_search: the GUI's move classifier ("Classify" button, default off)
+# runs fixed-depth basic_search searches in-process on a worker thread
+# (search/include/search/move_classifier.hpp).
 target_link_libraries(chess_engine PRIVATE
     chess_engine_core
+    chess_search
     user32
     gdi32
     gdiplus
@@ -229,6 +235,19 @@ target_link_libraries(navigation_tests PRIVATE
 
 add_test(NAME chess_navigation COMMAND navigation_tests)
 
+# Move classifier (MoveClassifiers option, GUI "Classify" button): label
+# thresholds with synthetic scores, mate rules, the sacrifice check, a few
+# real fixed-depth analyses and the default-off UCI option.
+add_executable(move_classifier_tests
+    tests/move_classifier_tests.cpp
+)
+
+target_link_libraries(move_classifier_tests PRIVATE
+    chess_search
+)
+
+add_test(NAME chess_move_classifier COMMAND move_classifier_tests)
+
 # NNUE training data converter. Streams the Lichess eval DB from stdin:
 #   zstd -dc data/raw/lichess_db_eval.jsonl.zst | convert_lichess out.bin
 add_executable(convert_lichess
@@ -249,3 +268,40 @@ target_link_libraries(nnue_tests PRIVATE
 
 add_test(NAME chess_nnue COMMAND nnue_tests
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Option 2 (king buckets): same tests against the trained king-bucket net and
+# its PyTorch reference positions (skipped if the files are missing).
+add_test(NAME chess_nnue_hka COMMAND nnue_tests
+    nets/nn_hka512_v1.nnue tools/nnue/test_positions_hka.txt
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Opening book (search/opening_book.hpp, lichess-org/chess-openings CC0 data
+# compiled in from search/src/opening_book_data.inc): lookups, SAN parsing,
+# the "book" label overriding eval labels and leaving the book.
+add_executable(opening_book_tests
+    tests/opening_book_tests.cpp
+)
+
+target_link_libraries(opening_book_tests PRIVATE
+    chess_search
+)
+
+add_test(NAME chess_opening_book COMMAND opening_book_tests)
+
+# Move variety (MoveVarietyCp / MoveVarietySeed, GUI "Variety" button):
+# variety 0 equals the normal search, picks stay within the window (checked
+# against exact plain alpha-beta scores), mate scores are never randomised,
+# seeds are reproducible.
+add_executable(move_variety_tests
+    tests/move_variety_tests.cpp
+)
+
+target_include_directories(move_variety_tests PRIVATE
+    engine_ui
+)
+
+target_link_libraries(move_variety_tests PRIVATE
+    chess_search
+)
+
+add_test(NAME chess_move_variety COMMAND move_variety_tests)

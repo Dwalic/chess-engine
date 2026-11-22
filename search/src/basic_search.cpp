@@ -482,6 +482,49 @@ namespace search
                 result.depth = depth;
             }
 
+            // Move variety: the root moves that score >= threshold at this
+            // depth. bestMove is always included without a search; every
+            // other move gets one null-window search (threshold - 1,
+            // threshold), the same call as a PVS scout at the root, so the
+            // answer "score >= threshold" is exact for this search. Returns
+            // an empty list if aborted (stop flag / deadline).
+            std::vector<Move> varietyCandidates(
+                const std::vector<Move> &moves,
+                int depth,
+                int threshold,
+                const Move &bestMove)
+            {
+                rootDepth_ = depth;
+                evalStack_[0] = NoEval;
+
+                std::vector<Move> candidates{bestMove};
+
+                for (const Move &move : moves)
+                {
+                    if (move == bestMove)
+                    {
+                        continue;
+                    }
+
+                    const SearchBoard::Undo undo = board_.make(move);
+                    const int score =
+                        -negamax(depth - 1, -threshold, -threshold + 1, 1);
+                    board_.unmake(move, undo);
+
+                    if (context_.aborted)
+                    {
+                        return {};
+                    }
+
+                    if (score >= threshold)
+                    {
+                        candidates.push_back(move);
+                    }
+                }
+
+                return candidates;
+            }
+
         private:
             int negamax(int depth, int alpha, int beta, int ply,
                         bool allowNull = true)
@@ -1264,6 +1307,31 @@ namespace search
 
         const int maxDepth = std::max(limits.maxDepth, 1);
 
+        // Move variety keeps the last quarter of a timed search for its
+        // extra pass over the root moves. Off: the limits as given.
+        const bool variety = limits.varietyCp > 0;
+        std::optional<std::chrono::steady_clock::time_point> softDeadline =
+            limits.softDeadline;
+        std::optional<std::chrono::steady_clock::time_point> hardDeadline =
+            limits.hardDeadline;
+
+        if (variety)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const auto scaled = [start](auto deadline)
+            { return deadline <= start ? deadline : start + (deadline - start) * 3 / 4; };
+
+            if (softDeadline)
+            {
+                softDeadline = scaled(*softDeadline);
+            }
+
+            if (hardDeadline)
+            {
+                hardDeadline = scaled(*hardDeadline);
+            }
+        }
+
         SearchContext context;
         context.stop = limits.stop;
 
@@ -1279,13 +1347,13 @@ namespace search
                 const auto now = std::chrono::steady_clock::now();
 
                 if ((limits.stop != nullptr && limits.stop->load()) ||
-                    (limits.softDeadline && now >= *limits.softDeadline) ||
-                    (limits.hardDeadline && now >= *limits.hardDeadline))
+                    (softDeadline && now >= *softDeadline) ||
+                    (hardDeadline && now >= *hardDeadline))
                 {
                     break;
                 }
 
-                context.deadline = limits.hardDeadline;
+                context.deadline = hardDeadline;
             }
 
             searcher->searchRoot(moves, depth, result);
@@ -1314,6 +1382,40 @@ namespace search
             const auto best =
                 std::find(moves.begin(), moves.end(), result.bestMove);
             std::rotate(moves.begin(), best, best + 1);
+        }
+
+        result.trueBestMove = result.bestMove;
+
+        // Move variety: never away from a forced mate (or from the best
+        // defence against one), never with a single legal move, never
+        // after "stop".
+        if (variety && result.hasMove && !isMateScore(result.score) &&
+            moves.size() > 1 &&
+            !(limits.stop != nullptr && limits.stop->load()))
+        {
+            // Same depth as the result, with the full time limit. The
+            // last iteration may have been abandoned at the reduced
+            // deadline, so clear that abort first.
+            const int cp = std::min(limits.varietyCp, MaxMoveVarietyCp);
+            context.aborted = false;
+            context.deadline = limits.hardDeadline;
+
+            const std::vector<Move> candidates = searcher->varietyCandidates(
+                moves, result.depth, result.score - cp, result.bestMove);
+
+            if (!context.aborted && !candidates.empty())
+            {
+                result.varietyCandidates =
+                    static_cast<int>(candidates.size());
+
+                std::mt19937_64 clockRng(static_cast<std::uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count()));
+                std::mt19937_64 &rng =
+                    limits.varietyRng != nullptr ? *limits.varietyRng : clockRng;
+                std::uniform_int_distribution<std::size_t> pick(
+                    0, candidates.size() - 1);
+                result.bestMove = candidates[pick(rng)];
+            }
         }
 
         result.nodes = 1 + context.nodes;

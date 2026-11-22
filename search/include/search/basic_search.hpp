@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <random>
 #include <vector>
 
 namespace search
@@ -94,6 +95,16 @@ namespace search
 
         // Depth (plies) of the search that produced bestMove/score.
         int depth{0};
+
+        // Move variety (SearchLimits::varietyCp > 0, searchIterative only):
+        // trueBestMove is the best move of the normal search and score stays
+        // its score; bestMove is the randomly picked candidate (equal to
+        // trueBestMove when variety is off or was not applied).
+        // varietyCandidates is the size of the candidate set the pick came
+        // from (0 when variety was off or not applied: mate score, single
+        // legal move, or no time left for the extra pass).
+        chess::Move trueBestMove{};
+        int varietyCandidates{0};
     };
 
     // Fixed-depth negamax with alpha-beta pruning. depth is in plies and is
@@ -121,7 +132,23 @@ namespace search
         // detection). Only the ones since the last capture or pawn move
         // matter.
         std::vector<chess::Position> history;
+
+        // Move variety (UCI MoveVarietyCp, default 0 = off, max
+        // MaxMoveVarietyCp). When > 0, after the normal search every other
+        // root move gets a null-window search at the same depth to test
+        // whether it scores >= best - varietyCp; the move played is picked
+        // uniformly at random among those candidates (best included).
+        // Never applied when the best score is a mate score (for or
+        // against). With 0 the search is exactly the normal one.
+        int varietyCp{0};
+
+        // Random source for the pick. nullptr: a generator seeded from the
+        // clock is used.
+        std::mt19937_64 *varietyRng{nullptr};
     };
+
+    // Largest accepted MoveVarietyCp.
+    inline constexpr int MaxMoveVarietyCp = 50;
 
     // Search features (not evaluation). All on by default; each one can be
     // switched off (UCI setoption) to measure what it is worth. With all of

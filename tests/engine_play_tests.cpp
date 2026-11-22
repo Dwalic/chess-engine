@@ -66,6 +66,7 @@ namespace
         // The GUI shows these after every engine move.
         require(info.depth >= 1 && info.nodes > 0,
                 "no \"info depth ... nodes ...\" line before bestmove");
+        require(info.hasScore, "no \"score\" on the last info line before bestmove");
 
         const std::optional<chess::Move> move =
             chess::parseUciMove(game.position(), reply);
@@ -143,13 +144,76 @@ namespace
         require(!parseSearchInfo("info depth 4", info) && info.depth == 9,
                 "info line without nodes changed the search info");
         require(!parseSearchInfo("bestmove e2e4", info), "bestmove parsed as info");
-        require(searchInfoLabel(info) == L"depth 9  nodes 1,234,567", "search info label");
+        require(info.hasScore && !info.mate && info.score == 31, "cp score not parsed");
+        require(searchInfoLabel(info) == L"depth 9  nodes 1,234,567  eval +0.31",
+                "search info label");
         require(groupThousands(0) == L"0" && groupThousands(999) == L"999" &&
                     groupThousands(1000) == L"1,000" &&
                     groupThousands(123456789) == L"123,456,789",
                 "thousands separators");
 
+        SearchInfo noScore;
+        require(parseSearchInfo("info depth 9 nodes 1234567", noScore) && !noScore.hasScore &&
+                    searchInfoLabel(noScore) == L"depth 9  nodes 1,234,567",
+                "label without a score");
+        require(parseSearchInfo("info depth 12 score mate 3 nodes 99 pv d1h5", info) &&
+                    info.hasScore && info.mate && info.score == 3,
+                "mate score not parsed");
+        require(parseSearchInfo("info depth 12 score mate -2 nodes 99", info) && info.mate &&
+                    info.score == -2,
+                "negative mate score not parsed");
+        require(parseSearchInfo("info depth 13 nodes 120", info) && !info.hasScore &&
+                    !info.mate,
+                "score from an older info line kept");
+
         std::cout << "search info parsing ok\n";
+    }
+
+    // Engine-view UCI score -> white-view eval text.
+    void checkEvalWhiteView()
+    {
+        using namespace chess_ui;
+
+        const auto evalFor = [](const char *line, bool searcherIsWhite)
+        {
+            SearchInfo info;
+            require(parseSearchInfo(line, info), std::string("not parsed: ") + line);
+            return evalText(toWhiteView(info, searcherIsWhite));
+        };
+
+        // Engine plays white: score unchanged.
+        require(evalFor("info depth 7 score cp 35 nodes 450347", true) == L"+0.35",
+                "white engine +35 cp");
+        require(evalFor("info depth 7 score cp -120 nodes 1", true) == L"-1.20",
+                "white engine -120 cp");
+        require(evalFor("info depth 7 score mate 3 nodes 1", true) == L"M3",
+                "white engine mates in 3");
+        require(evalFor("info depth 7 score mate -3 nodes 1", true) == L"-M3",
+                "white engine gets mated in 3");
+
+        // Engine plays black: + for the engine means black is better.
+        require(evalFor("info depth 7 score cp 35 nodes 1", false) == L"-0.35",
+                "black engine +35 cp");
+        require(evalFor("info depth 7 score cp -120 nodes 1", false) == L"+1.20",
+                "black engine -120 cp");
+        require(evalFor("info depth 7 score mate 3 nodes 1", false) == L"-M3",
+                "black engine mates in 3");
+        require(evalFor("info depth 7 score mate -3 nodes 1", false) == L"M3",
+                "black engine gets mated in 3");
+
+        // Formatting edge cases.
+        require(evalFor("info depth 1 score cp 0 nodes 1", false) == L"0.00", "zero eval");
+        require(evalFor("info depth 1 score cp 5 nodes 1", true) == L"+0.05", "+5 cp");
+        require(evalFor("info depth 1 score cp -7 nodes 1", true) == L"-0.07", "-7 cp");
+        require(evalFor("info depth 1 score cp 1234 nodes 1", true) == L"+12.34", "+1234 cp");
+
+        SearchInfo full;
+        require(parseSearchInfo("info depth 7 score cp 35 nodes 450347", full), "full line");
+        require(searchInfoLabel(toWhiteView(full, false)) ==
+                    L"depth 7  nodes 450,347  eval -0.35",
+                "label with black engine eval");
+
+        std::cout << "eval white view ok\n";
     }
 
     bool over(const chess::Game &game)
@@ -173,6 +237,7 @@ int main(int argc, char **argv)
     {
         checkThinkTime();
         checkSearchInfo();
+        checkEvalWhiteView();
 
         const std::string pathUtf8 = argv[1];
         const std::wstring path(pathUtf8.begin(), pathUtf8.end());

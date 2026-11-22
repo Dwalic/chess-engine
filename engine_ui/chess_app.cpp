@@ -36,6 +36,57 @@ namespace chess_ui
         // Posted by the engine worker thread when a search has finished.
         constexpr UINT kEngineMoveMessage = WM_APP + 1;
 
+        // Posted by the move classifier thread when a human move has been
+        // classified.
+        constexpr UINT kClassifyDoneMessage = WM_APP + 2;
+
+        // chess.com game review colours for the classification badges.
+        Color classColour(search::MoveClass cls)
+        {
+            switch (cls)
+            {
+            case search::MoveClass::Brilliant:
+                return Color(255, 38, 194, 163); // teal
+            case search::MoveClass::Best:
+                return Color(255, 129, 182, 76); // green
+            case search::MoveClass::Excellent:
+                return Color(255, 150, 188, 75); // light green
+            case search::MoveClass::Good:
+                return Color(255, 150, 175, 139); // grey green
+            case search::MoveClass::Inaccuracy:
+                return Color(255, 247, 198, 49); // yellow
+            case search::MoveClass::Mistake:
+                return Color(255, 255, 164, 89); // orange
+            case search::MoveClass::Blunder:
+                return Color(255, 250, 65, 45); // red
+            case search::MoveClass::Book:
+                return Color(255, 168, 136, 101); // book brown
+            }
+
+            return Color(255, 128, 128, 128);
+        }
+
+        // Text glyph of a badge; Best (star), Good (tick) and Book (open
+        // book) are drawn as shapes and have none.
+        const wchar_t *classGlyph(search::MoveClass cls)
+        {
+            switch (cls)
+            {
+            case search::MoveClass::Brilliant:
+                return L"!!";
+            case search::MoveClass::Excellent:
+                return L"!";
+            case search::MoveClass::Inaccuracy:
+                return L"?!";
+            case search::MoveClass::Mistake:
+                return L"?";
+            case search::MoveClass::Blunder:
+                return L"??";
+            default:
+                return L"";
+            }
+        }
+
         constexpr double kMoveDurationMs = 170.0;
         constexpr double kDropDurationMs = 110.0;
         constexpr double kSnapBackDurationMs = 150.0;
@@ -53,6 +104,8 @@ namespace chess_ui
         constexpr float kFenCardHeight = 132.0f;
         constexpr float kMovesHeaderHeight = 44.0f;
         constexpr float kMoveRowHeight = 30.0f;
+        // Opening name strip under the moves header.
+        constexpr float kOpeningStripHeight = 30.0f;
         constexpr float kMinSquare = 40.0f;
         constexpr float kMinPanelHeight = 560.0f;
 
@@ -387,6 +440,8 @@ namespace chess_ui
         buttons_[static_cast<int>(ButtonId::LoadFen)] = {ButtonId::LoadFen, {}, false};
         buttons_[static_cast<int>(ButtonId::Opponent)] = {ButtonId::Opponent, {}, false};
         buttons_[static_cast<int>(ButtonId::ThinkTime)] = {ButtonId::ThinkTime, {}, false};
+        buttons_[static_cast<int>(ButtonId::Classify)] = {ButtonId::Classify, {}, false};
+        buttons_[static_cast<int>(ButtonId::Variety)] = {ButtonId::Variety, {}, false};
 
         startFen_ = game_.getFEN();
 
@@ -399,6 +454,7 @@ namespace chess_ui
 
     ChessApp::~ChessApp()
     {
+        stopClassifier();
         cancelEngine();
         engine_.shutdown();
 
@@ -539,6 +595,10 @@ namespace chess_ui
 
     bool ChessApp::create(int showCommand)
     {
+        // Opening book (search/opening_book.hpp): built once here so the
+        // first move does not pay for it.
+        search::OpeningBook::instance();
+
         if (!gdiplus_.ok())
         {
             return false;
@@ -998,7 +1058,12 @@ namespace chess_ui
             onEngineMove();
             return 0;
 
+        case kClassifyDoneMessage:
+            onClassificationDone();
+            return 0;
+
         case WM_DESTROY:
+            stopClassifier();
             cancelEngine();
             engine_.shutdown();
             KillTimer(window_, kAnimationTimer);
@@ -1082,7 +1147,6 @@ namespace chess_ui
 
         const float buttonHeight = scalef(kButtonHeight);
         const float buttonGap = scalef(8.0f);
-        const float buttonWidth = (panelWidth - buttonGap) / 2.0f;
         const float opponentTop = layout.fenCard.Y - gap - (3.0f * buttonHeight + 2.0f * buttonGap);
         const float buttonsTop = opponentTop + buttonHeight + buttonGap;
 
@@ -1094,11 +1158,17 @@ namespace chess_ui
             std::max(scalef(80.0f), opponentTop - gap - movesTop));
 
         const float headerHeight = scalef(kMovesHeaderHeight);
-        layout.movesArea = RectF(
+        const float openingHeight = scalef(kOpeningStripHeight);
+        layout.openingStrip = RectF(
             layout.movesCard.X,
             layout.movesCard.Y + headerHeight,
             layout.movesCard.Width,
-            std::max(0.0f, layout.movesCard.Height - headerHeight - scalef(6.0f)));
+            openingHeight);
+        layout.movesArea = RectF(
+            layout.movesCard.X,
+            layout.movesCard.Y + headerHeight + openingHeight,
+            layout.movesCard.Width,
+            std::max(0.0f, layout.movesCard.Height - headerHeight - openingHeight - scalef(6.0f)));
 
         auto setButton = [this](ButtonId id, RectF rect)
         {
@@ -1109,10 +1179,16 @@ namespace chess_ui
         const float thinkWidth = scalef(104.0f);
         setButton(ButtonId::Opponent, RectF(px, opponentTop, panelWidth - thinkWidth - buttonGap, buttonHeight));
         setButton(ButtonId::ThinkTime, RectF(px + panelWidth - thinkWidth, opponentTop, thinkWidth, buttonHeight));
-        setButton(ButtonId::NewGame, RectF(px, buttonsTop, buttonWidth, buttonHeight));
-        setButton(ButtonId::Undo, RectF(px + buttonWidth + buttonGap, buttonsTop, buttonWidth, buttonHeight));
-        setButton(ButtonId::Flip, RectF(px, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
-        setButton(ButtonId::Theme, RectF(px + buttonWidth + buttonGap, buttonsTop + buttonHeight + buttonGap, buttonWidth, buttonHeight));
+        // New game | Undo | Classify share the second row.
+        const float thirdWidth = (panelWidth - 2.0f * buttonGap) / 3.0f;
+        setButton(ButtonId::NewGame, RectF(px, buttonsTop, thirdWidth, buttonHeight));
+        setButton(ButtonId::Undo, RectF(px + thirdWidth + buttonGap, buttonsTop, thirdWidth, buttonHeight));
+        setButton(ButtonId::Classify, RectF(px + 2.0f * (thirdWidth + buttonGap), buttonsTop, thirdWidth, buttonHeight));
+        // Flip | Theme | Variety share the third row (Variety under Classify).
+        const float thirdRowTop = buttonsTop + buttonHeight + buttonGap;
+        setButton(ButtonId::Flip, RectF(px, thirdRowTop, thirdWidth, buttonHeight));
+        setButton(ButtonId::Theme, RectF(px + thirdWidth + buttonGap, thirdRowTop, thirdWidth, buttonHeight));
+        setButton(ButtonId::Variety, RectF(px + 2.0f * (thirdWidth + buttonGap), thirdRowTop, thirdWidth, buttonHeight));
 
         const float pad = scalef(14.0f);
         layout.fenBox = RectF(
@@ -1611,6 +1687,7 @@ namespace chess_ui
         drawHighlights(g);
         drawLegalMarkers(g);
         drawPieces(g);
+        drawClassificationIcons(g);
         drawPromotionChooser(g);
         drawGameOverOverlay(g);
         drawDraggedPiece(g);
@@ -2152,7 +2229,7 @@ namespace chess_ui
         drawStatusCard(g);
         drawMovesCard(g);
 
-        for (const ButtonId id : {ButtonId::Opponent, ButtonId::ThinkTime, ButtonId::NewGame, ButtonId::Undo, ButtonId::Flip, ButtonId::Theme})
+        for (const ButtonId id : {ButtonId::Opponent, ButtonId::ThinkTime, ButtonId::NewGame, ButtonId::Undo, ButtonId::Classify, ButtonId::Flip, ButtonId::Theme, ButtonId::Variety})
         {
             drawButton(g, buttons_[static_cast<int>(id)]);
         }
@@ -2226,7 +2303,8 @@ namespace chess_ui
 
         if (lastSearch_)
         {
-            // "depth 9  nodes 1,234,567" for the engine's last move.
+            // "depth 9  nodes 1,234,567  eval +0.35" for the engine's last
+            // move (eval from white's view).
             drawText(g, searchInfoLabel(*lastSearch_), smallFont_.get(), kTextSecondary,
                      RectF(card.X + pad, card.Y, card.Width - 2.0f * pad, headerHeight),
                      Gdiplus::StringAlignmentFar);
@@ -2242,6 +2320,10 @@ namespace chess_ui
 
         Gdiplus::SolidBrush divider(kDivider);
         g.FillRectangle(&divider, RectF(card.X, card.Y + headerHeight - 1.0f, card.Width, 1.0f));
+
+        drawOpeningStrip(g);
+        const RectF &strip = layout_.openingStrip;
+        g.FillRectangle(&divider, RectF(card.X, strip.Y + strip.Height - 1.0f, card.Width, 1.0f));
 
         const RectF &area = layout_.movesArea;
 
@@ -2312,6 +2394,19 @@ namespace chess_ui
                 drawText(g, text, font, current ? kTextPrimary : Color(255, 222, 221, 218),
                          RectF(x, y, columnWidth, rowHeight),
                          Gdiplus::StringAlignmentNear);
+
+                // Classification badge right after the move text.
+                if (const std::optional<search::MoveClass> cls = classificationAt(index))
+                {
+                    Gdiplus::RectF bounds;
+                    g.MeasureString(text.c_str(), static_cast<INT>(text.size()), font,
+                                    Gdiplus::PointF(0.0f, 0.0f), &bounds);
+
+                    const float radius = rowHeight * 0.26f;
+                    const float cx = std::min(x + bounds.Width + scalef(4.0f) + radius,
+                                              x + columnWidth - radius - scalef(2.0f));
+                    drawClassBadge(g, cx, y + rowHeight / 2.0f, radius, *cls);
+                }
             };
 
             const float whiteX = area.X + pad + numberWidth;
@@ -2416,6 +2511,12 @@ namespace chess_ui
         case ButtonId::ThinkTime:
             label = thinkTimeLabel(engineMoveTimeMs_);
             break;
+        case ButtonId::Classify:
+            label = classifyMoves_ ? L"Classify: On" : L"Classify: Off";
+            break;
+        case ButtonId::Variety:
+            label = varietyLabel(engineVarietyCp_);
+            break;
         default:
             break;
         }
@@ -2479,6 +2580,12 @@ namespace chess_ui
             break;
         case ButtonId::ThinkTime:
             cycleThinkTime();
+            break;
+        case ButtonId::Classify:
+            toggleClassifiers();
+            break;
+        case ButtonId::Variety:
+            cycleVariety();
             break;
         default:
             break;
@@ -2945,17 +3052,41 @@ namespace chess_ui
 
     void ChessApp::playMove(
         const chess::Move &move,
-        std::optional<BoardPoint> dropPoint)
+        std::optional<BoardPoint> dropPoint,
+        bool humanMove)
     {
         // Human moves only reach here on the latest position. An engine
         // reply can arrive while an older position is shown: it is appended
         // to the live game and the view stays where it is.
         const bool browsing = isBrowsing();
         const chess::Position before = game_.position();
+        const int ply = livePlies();
 
         if (!game_.makeMove(move))
         {
             return;
+        }
+
+        if (classifyMoves_ && humanMove)
+        {
+            // Opening book first: a move that keeps the game in book is
+            // labelled Book at once and never searched or judged by eval.
+            const search::BookTrace book = bookTrace(game_);
+            const std::size_t index = static_cast<std::size_t>(ply);
+
+            if (index < book.moveInBook.size() && book.moveInBook[index])
+            {
+                if (classifications_.size() <= index)
+                {
+                    classifications_.resize(index + 1);
+                }
+
+                classifications_[index] = search::MoveClass::Book;
+            }
+            else
+            {
+                queueClassification(ply, before, move);
+            }
         }
 
         if (!browsing)
@@ -2982,6 +3113,7 @@ namespace chess_ui
         cancelInteraction();
         nav_.followLatest();
         game_.reset();
+        cancelClassifications();
         lastSearch_.reset();
         startFen_ = game_.getFEN();
         gameOverDismissed_ = false;
@@ -3017,6 +3149,8 @@ namespace chess_ui
         {
             game_.undo();
         }
+
+        trimClassifications();
 
         cancelInteraction();
         gameOverDismissed_ = false;
@@ -3111,6 +3245,7 @@ namespace chess_ui
         try
         {
             game_.loadFEN(toUtf8(text));
+            cancelClassifications();
             startFen_ = game_.getFEN();
             lastSearch_.reset();
             nav_.followLatest();
@@ -3343,12 +3478,24 @@ namespace chess_ui
         invalidatePanel();
     }
 
+    void ChessApp::cycleVariety()
+    {
+        // Like Think: only changes the value, which is sent to the engine
+        // (MoveVarietyCp) right before its next move. The move classifier
+        // is not affected: it runs its own in-process searches and always
+        // judges against the engine's true best move.
+        engineVarietyCp_ = nextVarietyCp(engineVarietyCp_);
+        invalidatePanel();
+    }
+
     bool ChessApp::startEngine(bool withNnue)
     {
         // A fresh process for every engine mode, so a net loaded for the
         // NNUE mode can never leak into "Basic search" (piece-square eval,
         // the engine default).
         engine_.shutdown();
+        // A fresh process starts with MoveVarietyCp 0 (off).
+        engineVarietySent_ = 0;
 
         const std::wstring path = defaultEnginePath();
         std::string error;
@@ -3440,11 +3587,29 @@ namespace chess_ui
         const unsigned generation = engineGeneration_;
         const std::string position = enginePositionCommand();
         const std::string go = goMoveTimeCommand(engineMoveTimeMs_);
+        // Only sent when the Variety setting changed since the engine last
+        // got it (never with Variety left Off).
+        std::string variety;
+
+        if (engineVarietyCp_ != engineVarietySent_)
+        {
+            variety = varietyOptionCommand(engineVarietyCp_);
+            engineVarietySent_ = engineVarietyCp_;
+        }
+
         const HWND window = window_;
+        // The UCI score is from the searching side's view; the GUI shows it
+        // from white's view.
+        const bool searcherIsWhite = game_.sideToMove() == chess::Color::White;
 
         engineThinking_ = true;
-        engineThread_ = std::thread([this, generation, position, go, window]
+        engineThread_ = std::thread([this, generation, position, go, variety, window, searcherIsWhite]
         {
+            if (!variety.empty())
+            {
+                engine_.send(variety);
+            }
+
             SearchInfo info;
             info.depth = -1;
             const std::string move = engine_.bestMove(position, go, &info);
@@ -3452,8 +3617,9 @@ namespace chess_ui
             {
                 std::lock_guard<std::mutex> lock(engineMutex_);
                 engineResult_ = move;
-                engineResultInfo_ = info.depth >= 0 ? std::optional<SearchInfo>(info)
-                                                    : std::nullopt;
+                engineResultInfo_ =
+                    info.depth >= 0 ? std::optional<SearchInfo>(toWhiteView(info, searcherIsWhite))
+                                    : std::nullopt;
                 engineResultGeneration_ = generation;
             }
 
@@ -3533,7 +3699,458 @@ namespace chess_ui
         }
 
         lastSearch_ = info;
-        playMove(*move, std::nullopt);
+        playMove(*move, std::nullopt, false);
+    }
+
+    // --------------------------------------------------------------------
+    // Move classifier (human moves, "Classify" button, default off)
+    // --------------------------------------------------------------------
+
+    void ChessApp::toggleClassifiers()
+    {
+        classifyMoves_ = !classifyMoves_;
+
+        if (!classifyMoves_)
+        {
+            // Off: stop the worker and forget every label, so the app is
+            // exactly as without the feature. Switching on again classifies
+            // the moves played from then on.
+            cancelClassifications();
+            stopClassifier();
+        }
+
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+
+    void ChessApp::queueClassification(
+        int ply,
+        const chess::Position &before,
+        const chess::Move &move)
+    {
+        ClassifyJob job;
+        job.generation = classifyGeneration_;
+        job.ply = ply;
+        job.before = before;
+        job.move = move;
+
+        // Positions before `before` since the last capture or pawn move,
+        // for repetition detection in the classification searches.
+        chess::Position position = chess::Position::fromFEN(startFen_);
+        const std::vector<chess::MoveRecord> &records = game_.history();
+
+        for (const chess::MoveRecord &record : records)
+        {
+            job.line.push_back(record.move);
+
+            if (static_cast<int>(job.line.size()) > ply)
+            {
+                break;
+            }
+        }
+
+        for (int i = 0; i < ply && i < static_cast<int>(records.size()); ++i)
+        {
+            job.history.push_back(position);
+            position.makeMove(records[static_cast<std::size_t>(i)].move);
+
+            if (position.halfmoveClock() == 0)
+            {
+                job.history.clear();
+            }
+        }
+
+        if (!classifyThread_.joinable())
+        {
+            {
+                std::lock_guard<std::mutex> lock(classifyMutex_);
+                classifyQuit_ = false;
+            }
+
+            classifyThread_ = std::thread([this] { classifierLoop(); });
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(classifyMutex_);
+            classifyQueue_.push_back(std::move(job));
+        }
+
+        classifyWake_.notify_one();
+    }
+
+    void ChessApp::classifierLoop()
+    {
+        const HWND window = window_;
+
+        for (;;)
+        {
+            ClassifyJob job;
+
+            {
+                std::unique_lock<std::mutex> lock(classifyMutex_);
+                classifyWake_.wait(lock, [this]
+                                   { return classifyQuit_ || !classifyQueue_.empty(); });
+
+                if (classifyQuit_)
+                {
+                    return;
+                }
+
+                job = std::move(classifyQueue_.front());
+                classifyQueue_.pop_front();
+                classifyAbort_ = false;
+            }
+
+            // 1 or 2 fixed-depth searches (search::kClassifyDepth) in this
+            // process; this thread is the only user of the search in the GUI.
+            search::AnalyzeLimits limits;
+            limits.stop = &classifyAbort_;
+            const search::MoveAnalysis analysis =
+                search::analyzeMove(job.before, job.move, job.history, limits);
+
+            {
+                std::lock_guard<std::mutex> lock(classifyMutex_);
+                ClassifyDone done;
+                done.generation = job.generation;
+                done.ply = job.ply;
+                done.line = std::move(job.line);
+                done.ok = analysis.ok;
+                done.cls = analysis.result.cls;
+                classifyDone_.push_back(done);
+            }
+
+            PostMessageW(window, kClassifyDoneMessage, 0, 0);
+        }
+    }
+
+    void ChessApp::cancelClassifications()
+    {
+        ++classifyGeneration_;
+
+        {
+            std::lock_guard<std::mutex> lock(classifyMutex_);
+            classifyQueue_.clear();
+            classifyDone_.clear();
+            classifyAbort_ = true; // abandons the running analysis
+        }
+
+        classifications_.clear();
+    }
+
+    void ChessApp::stopClassifier()
+    {
+        if (!classifyThread_.joinable())
+        {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(classifyMutex_);
+            classifyQuit_ = true;
+            classifyQueue_.clear();
+            classifyAbort_ = true;
+        }
+
+        classifyWake_.notify_all();
+        classifyThread_.join();
+
+        std::lock_guard<std::mutex> lock(classifyMutex_);
+        classifyQuit_ = false;
+        classifyDone_.clear();
+    }
+
+    void ChessApp::onClassificationDone()
+    {
+        std::vector<ClassifyDone> done;
+
+        {
+            std::lock_guard<std::mutex> lock(classifyMutex_);
+            done.swap(classifyDone_);
+        }
+
+        const std::vector<chess::MoveRecord> &records = game_.history();
+        bool changed = false;
+
+        for (const ClassifyDone &result : done)
+        {
+            // Dropped when cancelled, switched off, or when the game no
+            // longer has the same moves up to this one (undo, other line).
+            if (!result.ok || !classifyMoves_ || result.generation != classifyGeneration_ ||
+                result.ply < 0 || result.ply >= static_cast<int>(records.size()) ||
+                result.line.size() != static_cast<std::size_t>(result.ply) + 1)
+            {
+                continue;
+            }
+
+            bool sameLine = true;
+
+            for (std::size_t i = 0; i < result.line.size(); ++i)
+            {
+                if (!(records[i].move == result.line[i]))
+                {
+                    sameLine = false;
+                    break;
+                }
+            }
+
+            if (!sameLine)
+            {
+                continue;
+            }
+
+            if (classifications_.size() < records.size())
+            {
+                classifications_.resize(records.size());
+            }
+
+            classifications_[static_cast<std::size_t>(result.ply)] = result.cls;
+            changed = true;
+        }
+
+        if (changed && window_ != nullptr)
+        {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+    }
+
+    void ChessApp::trimClassifications()
+    {
+        if (classifications_.size() > game_.history().size())
+        {
+            classifications_.resize(game_.history().size());
+        }
+    }
+
+    std::optional<search::MoveClass> ChessApp::classificationAt(int ply) const
+    {
+        if (!classifyMoves_ || ply < 0 || ply >= static_cast<int>(classifications_.size()))
+        {
+            return std::nullopt;
+        }
+
+        return classifications_[static_cast<std::size_t>(ply)];
+    }
+
+    search::BookTrace ChessApp::bookTrace(const chess::Game &game) const
+    {
+        std::vector<chess::Move> moves;
+        moves.reserve(game.history().size());
+
+        for (const chess::MoveRecord &record : game.history())
+        {
+            moves.push_back(record.move);
+        }
+
+        chess::Position start = chess::Position::startingPosition();
+
+        try
+        {
+            if (!startFen_.empty())
+            {
+                start = chess::Position::fromFEN(startFen_);
+            }
+        }
+        catch (const std::exception &)
+        {
+            return {};
+        }
+
+        return search::traceBook(start, moves);
+    }
+
+    void ChessApp::drawOpeningStrip(Gdiplus::Graphics &g)
+    {
+        // Last matched opening of the shown position (the most specific
+        // book name reached so far): book icon + "ECO name", with a muted
+        // "out of book" on the right once the game has left the book.
+        // "Out of book" alone when moves were played but no book position
+        // was reached; empty before the first move.
+        const RectF &strip = layout_.openingStrip;
+        const chess::Game &shown = shownGame();
+        const search::BookTrace book = bookTrace(shown);
+        const float pad = scalef(14.0f);
+        const float radius = strip.Height * 0.28f;
+
+        if (book.lastOpening == nullptr && shown.history().empty())
+        {
+            return;
+        }
+
+        if (book.lastOpening == nullptr)
+        {
+            drawText(g, L"Out of book", smallFont_.get(), kTextMuted,
+                     RectF(strip.X + pad, strip.Y, strip.Width - 2.0f * pad, strip.Height),
+                     Gdiplus::StringAlignmentNear);
+            return;
+        }
+
+        drawClassBadge(g, strip.X + pad + radius, strip.Y + strip.Height / 2.0f, radius,
+                       search::MoveClass::Book);
+
+        const float textX = strip.X + pad + 2.0f * radius + scalef(8.0f);
+        const std::wstring status = book.inBook ? L"" : L"out of book";
+        const float statusWidth = status.empty() ? 0.0f : scalef(78.0f);
+
+        drawText(g, toWide(search::openingText(book.lastOpening)), smallFont_.get(),
+                 book.inBook ? kTextPrimary : kTextSecondary,
+                 RectF(textX, strip.Y, strip.X + strip.Width - pad - statusWidth - textX, strip.Height),
+                 Gdiplus::StringAlignmentNear);
+
+        if (!status.empty())
+        {
+            drawText(g, status, smallFont_.get(), kTextMuted,
+                     RectF(strip.X + strip.Width - pad - statusWidth, strip.Y, statusWidth, strip.Height),
+                     Gdiplus::StringAlignmentFar);
+        }
+    }
+
+    void ChessApp::drawClassificationIcons(Gdiplus::Graphics &g)
+    {
+        if (!classifyMoves_)
+        {
+            return;
+        }
+
+        // The badge sits on the piece that made the move, for the last move
+        // of each side in the shown position (so a human move keeps its
+        // badge while the engine's reply is on the board), unless that
+        // piece has moved on or been captured since.
+        const std::vector<chess::MoveRecord> &records = shownGame().history();
+        const int plies = static_cast<int>(records.size());
+
+        for (int ply = std::max(0, plies - 2); ply < plies; ++ply)
+        {
+            const std::optional<search::MoveClass> cls = classificationAt(ply);
+
+            if (!cls)
+            {
+                continue;
+            }
+
+            const chess::Square to = records[static_cast<std::size_t>(ply)].move.to;
+
+            if (ply + 1 < plies)
+            {
+                const chess::Move &next = records[static_cast<std::size_t>(ply + 1)].move;
+
+                if (next.from == to || next.to == to)
+                {
+                    continue;
+                }
+            }
+
+            // Still sliding in, or being dragged away.
+            if (hiddenSquares_[to] || (drag_.dragging && drag_.from == to))
+            {
+                continue;
+            }
+
+            // Top-right corner of the destination square, inside the board.
+            const RectF rect = squareRect(to);
+            const float radius = rect.Width * 0.19f;
+            const float inset = rect.Width * 0.02f;
+            drawClassBadge(g, rect.X + rect.Width - radius - inset, rect.Y + radius + inset,
+                           radius, *cls);
+        }
+    }
+
+    void ChessApp::drawClassBadge(
+        Gdiplus::Graphics &g,
+        float cx,
+        float cy,
+        float radius,
+        search::MoveClass cls) const
+    {
+        const Gdiplus::SmoothingMode oldSmoothing = g.GetSmoothingMode();
+        const Gdiplus::TextRenderingHint oldHint = g.GetTextRenderingHint();
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+
+        // Drop shadow, coloured disc and a thin white ring (keeps the green
+        // badges visible on the green board theme).
+        Gdiplus::SolidBrush shadow(Color(90, 0, 0, 0));
+        g.FillEllipse(&shadow, RectF(cx - radius, cy - radius + radius * 0.12f,
+                                     2.0f * radius, 2.0f * radius));
+
+        Gdiplus::SolidBrush fill(classColour(cls));
+        const RectF disc(cx - radius, cy - radius, 2.0f * radius, 2.0f * radius);
+        g.FillEllipse(&fill, disc);
+
+        Gdiplus::Pen ring(Color(230, 255, 255, 255), std::max(1.0f, radius * 0.12f));
+        g.DrawEllipse(&ring, disc);
+
+        Gdiplus::SolidBrush white(Color(255, 255, 255, 255));
+
+        if (cls == search::MoveClass::Best)
+        {
+            // Five-pointed star.
+            constexpr double kPi = 3.14159265358979323846;
+            Gdiplus::PointF points[10];
+
+            for (int i = 0; i < 10; ++i)
+            {
+                const double angle = -kPi / 2.0 + i * kPi / 5.0;
+                const float r = radius * (i % 2 == 0 ? 0.66f : 0.28f);
+                points[i] = Gdiplus::PointF(
+                    cx + r * static_cast<float>(std::cos(angle)),
+                    cy + r * static_cast<float>(std::sin(angle)) + radius * 0.04f);
+            }
+
+            g.FillPolygon(&white, points, 10);
+        }
+        else if (cls == search::MoveClass::Book)
+        {
+            // Open book: two white pages with a gap for the spine.
+            const float gap = radius * 0.05f;
+            const Gdiplus::PointF left[4] = {
+                Gdiplus::PointF(cx - gap, cy - radius * 0.30f),
+                Gdiplus::PointF(cx - radius * 0.60f, cy - radius * 0.44f),
+                Gdiplus::PointF(cx - radius * 0.60f, cy + radius * 0.34f),
+                Gdiplus::PointF(cx - gap, cy + radius * 0.48f),
+            };
+            const Gdiplus::PointF right[4] = {
+                Gdiplus::PointF(cx + gap, cy - radius * 0.30f),
+                Gdiplus::PointF(cx + radius * 0.60f, cy - radius * 0.44f),
+                Gdiplus::PointF(cx + radius * 0.60f, cy + radius * 0.34f),
+                Gdiplus::PointF(cx + gap, cy + radius * 0.48f),
+            };
+            g.FillPolygon(&white, left, 4);
+            g.FillPolygon(&white, right, 4);
+        }
+        else if (cls == search::MoveClass::Good)
+        {
+            // Tick.
+            Gdiplus::Pen tick(Color(255, 255, 255, 255), radius * 0.26f);
+            tick.SetStartCap(Gdiplus::LineCapRound);
+            tick.SetEndCap(Gdiplus::LineCapRound);
+            tick.SetLineJoin(Gdiplus::LineJoinRound);
+            const Gdiplus::PointF points[3] = {
+                Gdiplus::PointF(cx - radius * 0.42f, cy + radius * 0.02f),
+                Gdiplus::PointF(cx - radius * 0.10f, cy + radius * 0.34f),
+                Gdiplus::PointF(cx + radius * 0.44f, cy - radius * 0.32f),
+            };
+            g.DrawLines(&tick, points, 3);
+        }
+        else
+        {
+            // "!!", "!", "?!", "?" or "??" in bold white.
+            const std::wstring glyph = classGlyph(cls);
+            const float size = radius * (glyph.size() > 1 ? 1.05f : 1.30f);
+            Gdiplus::Font font(L"Segoe UI", size, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+            Gdiplus::StringFormat format;
+            format.SetAlignment(Gdiplus::StringAlignmentCenter);
+            format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap |
+                                  Gdiplus::StringFormatFlagsNoClip);
+
+            const RectF box(cx - radius * 1.5f, cy - radius * 1.5f, radius * 3.0f,
+                            radius * 3.0f);
+            g.DrawString(glyph.c_str(), static_cast<INT>(glyph.size()), &font, box, &format,
+                         &white);
+        }
+
+        g.SetSmoothingMode(oldSmoothing);
+        g.SetTextRenderingHint(oldHint);
     }
 
     // --------------------------------------------------------------------
