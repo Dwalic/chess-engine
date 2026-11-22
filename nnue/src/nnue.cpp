@@ -27,11 +27,20 @@ namespace nnue
     {
 
         constexpr std::size_t HeaderWords = 7;
-        constexpr std::size_t PayloadBytes =
-            HeaderWords * 4 + sizeof(std::int16_t) * Inputs * Hidden +
-            sizeof(std::int16_t) * Hidden + sizeof(std::int16_t) * 2 * Hidden +
-            sizeof(std::int32_t);
-        constexpr std::size_t FileBytes = PayloadBytes + 4;
+
+        constexpr std::size_t ftWeightCount(std::uint32_t featureSet) noexcept
+        {
+            return static_cast<std::size_t>(bucketCount(featureSet)) *
+                   Inputs * Hidden;
+        }
+
+        constexpr std::size_t payloadBytes(std::uint32_t featureSet) noexcept
+        {
+            return HeaderWords * 4 +
+                   sizeof(std::int16_t) * ftWeightCount(featureSet) +
+                   sizeof(std::int16_t) * Hidden +
+                   sizeof(std::int16_t) * 2 * Hidden + sizeof(std::int32_t);
+        }
 
         std::uint32_t fnv1a(const unsigned char *data, std::size_t n) noexcept
         {
@@ -75,12 +84,36 @@ namespace nnue
         }
 
         inline const std::int16_t *row(const Network &net, int code,
-                                       int square, int perspective) noexcept
+                                       int square, int perspective,
+                                       int key) noexcept
         {
             return net.ftWeights +
                    static_cast<std::size_t>(
-                       featureIndex(perspective, code, square)) *
+                       featureIndexKey(perspective, key, code, square)) *
                        Hidden;
+        }
+
+        inline const std::int16_t *row(const Network &net,
+                                       std::uint16_t packed, int perspective,
+                                       int key) noexcept
+        {
+            return row(net, packed >> 8, packed & 63, perspective, key);
+        }
+
+        inline void addRow(std::int16_t *out, const std::int16_t *w) noexcept
+        {
+            for (int i = 0; i < Hidden; ++i)
+            {
+                out[i] = static_cast<std::int16_t>(out[i] + w[i]);
+            }
+        }
+
+        inline void subRow(std::int16_t *out, const std::int16_t *w) noexcept
+        {
+            for (int i = 0; i < Hidden; ++i)
+            {
+                out[i] = static_cast<std::int16_t>(out[i] - w[i]);
+            }
         }
 
 #if NNUE_HAVE_AVX2_KERNELS
@@ -196,10 +229,9 @@ namespace nnue
             (std::istreambuf_iterator<char>(in)),
             std::istreambuf_iterator<char>());
 
-        if (data.size() != FileBytes)
+        if (data.size() < HeaderWords * 4)
         {
-            error = "wrong file size " + std::to_string(data.size()) +
-                    " (expected " + std::to_string(FileBytes) + ")";
+            error = "wrong file size " + std::to_string(data.size());
             return nullptr;
         }
 
@@ -214,7 +246,11 @@ namespace nnue
             return nullptr;
         }
 
-        if (header[1] != Version || header[2] != FeatureSetPlain768 ||
+        const std::uint32_t featureSet = header[2];
+
+        if (header[1] != Version ||
+            (featureSet != FeatureSetPlain768 &&
+             featureSet != FeatureSetKingBuckets8) ||
             header[3] != static_cast<std::uint32_t>(Hidden) ||
             header[4] != static_cast<std::uint32_t>(QA) ||
             header[5] != static_cast<std::uint32_t>(QB) ||
@@ -224,13 +260,23 @@ namespace nnue
             return nullptr;
         }
 
-        if (fnv1a(p, PayloadBytes) != readU32(p + PayloadBytes))
+        const std::size_t payload = payloadBytes(featureSet);
+
+        if (data.size() != payload + 4)
+        {
+            error = "wrong file size " + std::to_string(data.size()) +
+                    " (expected " + std::to_string(payload + 4) + ")";
+            return nullptr;
+        }
+
+        if (fnv1a(p, payload) != readU32(p + payload))
         {
             error = "checksum mismatch";
             return nullptr;
         }
 
         auto net = std::make_unique<Network>();
+        net->featureSet = featureSet;
         std::size_t offset = HeaderWords * 4;
         const auto take = [&](void *dst, std::size_t bytes)
         {
@@ -238,7 +284,8 @@ namespace nnue
             offset += bytes;
         };
 
-        take(net->ftWeights, sizeof(net->ftWeights));
+        take(net->ftWeights,
+             sizeof(std::int16_t) * ftWeightCount(featureSet));
         take(net->ftBias, sizeof(net->ftBias));
         take(net->outWeights, sizeof(net->outWeights));
         take(&net->outBias, sizeof(net->outBias));
@@ -262,10 +309,10 @@ namespace nnue
     bool saveNetwork(const Network &net, const std::string &path)
     {
         std::vector<unsigned char> out;
-        out.reserve(FileBytes);
+        out.reserve(payloadBytes(net.featureSet) + 4);
 
         for (std::uint32_t v :
-             {Magic, Version, FeatureSetPlain768,
+             {Magic, Version, net.featureSet,
               static_cast<std::uint32_t>(Hidden),
               static_cast<std::uint32_t>(QA), static_cast<std::uint32_t>(QB),
               static_cast<std::uint32_t>(Scale)})
@@ -279,7 +326,8 @@ namespace nnue
             out.insert(out.end(), b, b + bytes);
         };
 
-        put(net.ftWeights, sizeof(net.ftWeights));
+        put(net.ftWeights,
+            sizeof(std::int16_t) * ftWeightCount(net.featureSet));
         put(net.ftBias, sizeof(net.ftBias));
         put(net.outWeights, sizeof(net.outWeights));
         put(&net.outBias, sizeof(net.outBias));
@@ -326,24 +374,151 @@ namespace nnue
     void refresh(const Network &net, const std::uint8_t board[64],
                  Accumulator &acc) noexcept
     {
+        int kingSquare[2] = {0, 0};
+
+        for (int sq = 0; sq < 64; ++sq)
+        {
+            if ((board[sq] & 7) == 6)
+            {
+                kingSquare[board[sq] >> 3] = sq;
+            }
+        }
+
         for (int perspective = 0; perspective < 2; ++perspective)
         {
+            const int key =
+                kingKey(net.featureSet, perspective, kingSquare[perspective]);
             std::int16_t *out = acc.values[perspective];
             std::memcpy(out, net.ftBias, sizeof(net.ftBias));
 
             for (int sq = 0; sq < 64; ++sq)
             {
-                if (!board[sq])
+                if (board[sq])
                 {
-                    continue;
+                    addRow(out, row(net, board[sq], sq, perspective, key));
                 }
+            }
+        }
+    }
 
-                const std::int16_t *w = row(net, board[sq], sq, perspective);
+    void FinnyTable::reset(const Network &net) noexcept
+    {
+        for (auto &side : entries)
+        {
+            for (Entry &e : side)
+            {
+                std::memcpy(e.values, net.ftBias, sizeof(net.ftBias));
+                std::memset(e.pieces, 0, sizeof(e.pieces));
+            }
+        }
+    }
 
-                for (int i = 0; i < Hidden; ++i)
-                {
-                    out[i] = static_cast<std::int16_t>(out[i] + w[i]);
-                }
+    void refreshPerspective(const Network &net, FinnyTable &table,
+                            int perspective, int key,
+                            const std::uint64_t pieces[16],
+                            std::int16_t *out) noexcept
+    {
+        FinnyTable::Entry &e = table.entries[perspective][key];
+
+        for (int code = 1; code < 15; ++code)
+        {
+            if ((code & 7) == 0 || (code & 7) == 7)
+            {
+                continue;
+            }
+
+            std::uint64_t add = pieces[code] & ~e.pieces[code];
+            std::uint64_t sub = e.pieces[code] & ~pieces[code];
+
+            while (add)
+            {
+                const int sq = __builtin_ctzll(add);
+                add &= add - 1;
+                addRow(e.values, row(net, code, sq, perspective, key));
+            }
+
+            while (sub)
+            {
+                const int sq = __builtin_ctzll(sub);
+                sub &= sub - 1;
+                subRow(e.values, row(net, code, sq, perspective, key));
+            }
+
+            e.pieces[code] = pieces[code];
+        }
+
+        std::memcpy(out, e.values, sizeof(e.values));
+    }
+
+    void updatePerspective(const Network &net, int perspective, int key,
+                           const std::int16_t *in, std::int16_t *out,
+                           const std::uint16_t *added, int nAdd,
+                           const std::uint16_t *removed, int nSub) noexcept
+    {
+        const std::int16_t *a0 = row(net, added[0], perspective, key);
+        const std::int16_t *s0 = row(net, removed[0], perspective, key);
+
+#if NNUE_HAVE_AVX2_KERNELS
+        if (useAvx2())
+        {
+            const std::int16_t *a[2] = {a0, nullptr};
+            const std::int16_t *s[2] = {s0, nullptr};
+
+            if (nSub == 2)
+            {
+                s[1] = row(net, removed[1], perspective, key);
+            }
+
+            if (nAdd == 2)
+            {
+                a[1] = row(net, added[1], perspective, key);
+            }
+
+            if (nAdd == 1 && nSub == 1)
+            {
+                updateAvx2<1, 1>(in, out, a, s);
+            }
+            else if (nAdd == 1)
+            {
+                updateAvx2<1, 2>(in, out, a, s);
+            }
+            else
+            {
+                updateAvx2<2, 2>(in, out, a, s);
+            }
+
+            return;
+        }
+#endif
+
+        // One pass per case so every loop is a plain, vectorisable sum of a
+        // fixed number of rows.
+        if (nAdd == 1 && nSub == 1)
+        {
+            for (int i = 0; i < Hidden; ++i)
+            {
+                out[i] = static_cast<std::int16_t>(in[i] + a0[i] - s0[i]);
+            }
+        }
+        else if (nAdd == 1)
+        {
+            const std::int16_t *s1 = row(net, removed[1], perspective, key);
+
+            for (int i = 0; i < Hidden; ++i)
+            {
+                out[i] =
+                    static_cast<std::int16_t>(in[i] + a0[i] - s0[i] - s1[i]);
+            }
+        }
+        else
+        {
+            const std::int16_t *a1 = row(net, added[1], perspective, key);
+            const std::int16_t *s1 = row(net, removed[1], perspective, key);
+
+            for (int i = 0; i < Hidden; ++i)
+            {
+                out[i] = static_cast<std::int16_t>(in[i] + a0[i] + a1[i] -
+                                                   s0[i] - s1[i]);
             }
         }
     }
@@ -354,81 +529,9 @@ namespace nnue
     {
         for (int perspective = 0; perspective < 2; ++perspective)
         {
-            const std::int16_t *in = parent.values[perspective];
-            std::int16_t *out = child.values[perspective];
-            const std::int16_t *a0 =
-                row(net, added[0] >> 8, added[0] & 63, perspective);
-            const std::int16_t *s0 =
-                row(net, removed[0] >> 8, removed[0] & 63, perspective);
-
-#if NNUE_HAVE_AVX2_KERNELS
-            if (useAvx2())
-            {
-                const std::int16_t *a[2] = {a0, nullptr};
-                const std::int16_t *s[2] = {s0, nullptr};
-
-                if (nSub == 2)
-                {
-                    s[1] = row(net, removed[1] >> 8, removed[1] & 63,
-                               perspective);
-                }
-
-                if (nAdd == 2)
-                {
-                    a[1] = row(net, added[1] >> 8, added[1] & 63,
-                               perspective);
-                }
-
-                if (nAdd == 1 && nSub == 1)
-                {
-                    updateAvx2<1, 1>(in, out, a, s);
-                }
-                else if (nAdd == 1)
-                {
-                    updateAvx2<1, 2>(in, out, a, s);
-                }
-                else
-                {
-                    updateAvx2<2, 2>(in, out, a, s);
-                }
-
-                continue;
-            }
-#endif
-
-            // One pass per case so every loop is a plain, vectorisable
-            // sum of a fixed number of rows.
-            if (nAdd == 1 && nSub == 1)
-            {
-                for (int i = 0; i < Hidden; ++i)
-                {
-                    out[i] = static_cast<std::int16_t>(in[i] + a0[i] - s0[i]);
-                }
-            }
-            else if (nAdd == 1)
-            {
-                const std::int16_t *s1 =
-                    row(net, removed[1] >> 8, removed[1] & 63, perspective);
-
-                for (int i = 0; i < Hidden; ++i)
-                {
-                    out[i] = static_cast<std::int16_t>(in[i] + a0[i] - s0[i] -
-                                                       s1[i]);
-                }
-            }
-            else
-            {
-                const std::int16_t *a1 =
-                    row(net, added[1] >> 8, added[1] & 63, perspective);
-                const std::int16_t *s1 =
-                    row(net, removed[1] >> 8, removed[1] & 63, perspective);
-
-                for (int i = 0; i < Hidden; ++i)
-                {
-                    out[i] = static_cast<std::int16_t>(in[i] + a0[i] + a1[i] -
-                                                       s0[i] - s1[i]);
-                }
-            }
+            updatePerspective(net, perspective, 0, parent.values[perspective],
+                              child.values[perspective], added, nAdd, removed,
+                              nSub);
         }
     }
 

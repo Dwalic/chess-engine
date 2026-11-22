@@ -6,6 +6,9 @@
 //   3. symmetry: eval(position) == eval(colour-flipped position)
 //   4. quantisation: if the trained net and the PyTorch reference positions
 //      exist, the C++ integer eval must be within 5 cp of PyTorch
+// 1-3 run for both feature sets: plain 768 (option 1) and 768 x 8 mirrored
+// king buckets (option 2, refreshed through the finny table on bucket
+// changes).
 //
 // Usage: nnue_tests [net.nnue] [test_positions.txt]
 //   defaults: nets/nn512_v1.nnue tools/nnue/test_positions.txt (relative to
@@ -60,9 +63,11 @@ namespace
 
     // Random network with the value ranges a trained one has (weights
     // clipped to +-1.98: +-505 after x255, output +-127 after x64).
-    std::unique_ptr<nnue::Network> randomNetwork()
+    std::unique_ptr<nnue::Network> randomNetwork(
+        std::uint32_t featureSet = nnue::FeatureSetPlain768)
     {
         auto net = std::make_unique<nnue::Network>();
+        net->featureSet = featureSet;
 
         for (auto &w : net->ftWeights)
             w = static_cast<std::int16_t>(randomInt(-505, 505));
@@ -80,9 +85,12 @@ namespace
         return std::memcmp(a.values, b.values, sizeof(a.values)) == 0;
     }
 
-    void testFileFormat()
+    void testFileFormat(std::uint32_t featureSet)
     {
-        const auto net = randomNetwork();
+        const auto net = randomNetwork(featureSet);
+        const std::size_t ftBytes =
+            sizeof(std::int16_t) * nnue::Inputs * nnue::Hidden *
+            nnue::bucketCount(featureSet);
         const std::string path = "nnue_tests_tmp.nnue";
         require(nnue::saveNetwork(*net, path), "save network");
 
@@ -92,8 +100,9 @@ namespace
 
         if (loaded)
         {
-            require(std::memcmp(loaded->ftWeights, net->ftWeights,
-                                sizeof(net->ftWeights)) == 0 &&
+            require(loaded->featureSet == featureSet &&
+                        std::memcmp(loaded->ftWeights, net->ftWeights,
+                                    ftBytes) == 0 &&
                         std::memcmp(loaded->ftBias, net->ftBias,
                                     sizeof(net->ftBias)) == 0 &&
                         std::memcmp(loaded->outWeights, net->outWeights,
@@ -129,7 +138,7 @@ namespace
                     nnue::activeNetwork() == nullptr,
                 "empty EvalFile = piece-square");
 
-        std::cout << "file format: ok\n";
+        std::cout << "file format (feature set " << featureSet << "): ok\n";
     }
 
     std::vector<chess::Move> legalMoves(search::SearchBoard &board)
@@ -158,7 +167,10 @@ namespace
             "0 1",
             // Promotions with and without capture.
             "r3k2r/1P4P1/8/8/8/8/1p4p1/R3K2R w KQkq - 0 1",
-            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"};
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            // Open kings: many king-bucket and mirror changes.
+            "8/3k4/8/2pP4/8/4K3/5R2/8 w - - 0 1",
+            "r3k3/8/8/3q4/8/8/3Q4/4K2R w Kq - 0 1"};
 
         std::uint64_t checks = 0, moves = 0;
         int castles = 0, enPassants = 0, promotions = 0, captures = 0;
@@ -261,7 +273,7 @@ namespace
         return q;
     }
 
-    void testSymmetry(const nnue::Network &net)
+    void testSymmetry(const nnue::Network &net, const char *label)
     {
         int positions = 0;
 
@@ -291,7 +303,8 @@ namespace
             }
         }
 
-        std::cout << "symmetry: " << positions << " positions ok\n";
+        std::cout << "symmetry (" << label << "): " << positions
+                  << " positions ok\n";
     }
 
     void testAgainstPyTorch(const std::string &netPath,
@@ -363,10 +376,14 @@ int main(int argc, char **argv)
 
     try
     {
-        testFileFormat();
+        testFileFormat(nnue::FeatureSetPlain768);
+        testFileFormat(nnue::FeatureSetKingBuckets8);
         const auto net = randomNetwork();
         testIncremental(*net, "random net", 400);
-        testSymmetry(*net);
+        testSymmetry(*net, "random net");
+        const auto kbNet = randomNetwork(nnue::FeatureSetKingBuckets8);
+        testIncremental(*kbNet, "random king-bucket net", 400);
+        testSymmetry(*kbNet, "random king-bucket net");
         testAgainstPyTorch(netPath, positionsPath);
     }
     catch (const std::exception &e)

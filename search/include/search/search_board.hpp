@@ -645,33 +645,51 @@ namespace search
             if (!nnueStack_)
             {
                 nnueStack_ = std::make_unique<NnueEntry[]>(NnueCapacity);
+                finny_ = std::make_unique<nnue::FinnyTable>();
             }
 
+            finny_->reset(*net_);
             nnuePly_ = 0;
-            nnue::refresh(*net_, board_, nnueStack_[0].acc);
-            nnueStack_[0].computed = true;
+            NnueEntry &root = nnueStack_[0];
+
+            for (int p = 0; p < 2; ++p)
+            {
+                root.key[p] = static_cast<std::uint8_t>(
+                    nnue::kingKey(net_->featureSet, p, kingSquare_[p]));
+                nnue::refreshPerspective(*net_, *finny_, p, root.key[p],
+                                         pieces_, root.acc.values[p]);
+                root.computed[p] = true;
+            }
         }
 
         bool nnueEnabled() const noexcept { return net_ != nullptr; }
 
-        // Accumulator of the current position, brought up to date lazily:
-        // walk back to the last computed ply, then apply each recorded move
-        // as one fused parent + added - removed pass. Requires enableNnue().
+        // Accumulator of the current position, brought up to date lazily,
+        // separately per perspective: walk back to the last computed ply,
+        // then apply each recorded move as one fused parent + added -
+        // removed pass. A perspective whose king changed king bucket was
+        // already rebuilt (finny table) by make(), so a walk never crosses a
+        // king key change. Requires enableNnue().
         const nnue::Accumulator &nnueAccumulator() noexcept
         {
-            int i = nnuePly_;
-
-            while (!nnueStack_[i].computed)
+            for (int p = 0; p < 2; ++p)
             {
-                --i;
-            }
+                int i = nnuePly_;
 
-            for (; i < nnuePly_; ++i)
-            {
-                NnueEntry &child = nnueStack_[i + 1];
-                nnue::update(*net_, nnueStack_[i].acc, child.acc, child.added,
-                             child.nAdd, child.removed, child.nSub);
-                child.computed = true;
+                while (!nnueStack_[i].computed[p])
+                {
+                    --i;
+                }
+
+                for (; i < nnuePly_; ++i)
+                {
+                    NnueEntry &child = nnueStack_[i + 1];
+                    nnue::updatePerspective(
+                        *net_, p, child.key[p], nnueStack_[i].acc.values[p],
+                        child.acc.values[p], child.added, child.nAdd,
+                        child.removed, child.nSub);
+                    child.computed[p] = true;
+                }
             }
 
             return nnueStack_[nnuePly_].acc;
@@ -756,7 +774,7 @@ namespace search
                 if (net_)
                 {
                     NnueEntry &e = nnueStack_[++nnuePly_];
-                    e.computed = false;
+                    e.computed[0] = e.computed[1] = false;
                     e.nAdd = 2;
                     e.nSub = 2;
                     e.added[0] = packFeature(piece, to);
@@ -781,7 +799,7 @@ namespace search
             if (net_ && move.type != chess::MoveType::Castling)
             {
                 NnueEntry &e = nnueStack_[++nnuePly_];
-                e.computed = false;
+                e.computed[0] = e.computed[1] = false;
                 e.nAdd = 1;
                 e.added[0] = packFeature(board_[to], to);
                 e.removed[0] = packFeature(piece, from);
@@ -791,6 +809,30 @@ namespace search
                 {
                     e.removed[1] = packFeature(captured, capturedSquare);
                     e.nSub = 2;
+                }
+            }
+
+            if (net_)
+            {
+                // King buckets: a king move that changes its own king key
+                // rebuilds that perspective now, from the finny table.
+                NnueEntry &e = nnueStack_[nnuePly_];
+                const NnueEntry &parent = nnueStack_[nnuePly_ - 1];
+                e.key[0] = parent.key[0];
+                e.key[1] = parent.key[1];
+
+                if (type == King)
+                {
+                    const auto key = static_cast<std::uint8_t>(
+                        nnue::kingKey(net_->featureSet, us, kingSquare_[us]));
+
+                    if (key != e.key[us])
+                    {
+                        e.key[us] = key;
+                        nnue::refreshPerspective(*net_, *finny_, us, key,
+                                                 pieces_, e.acc.values[us]);
+                        e.computed[us] = true;
+                    }
                 }
             }
 
@@ -1467,7 +1509,8 @@ namespace search
             std::uint16_t removed[2];
             std::uint8_t nAdd;
             std::uint8_t nSub;
-            bool computed;
+            std::uint8_t key[2];  // king key per perspective at this ply
+            bool computed[2];     // per perspective
         };
 
         static constexpr int NnueCapacity = MaxSearchPly + 1;
@@ -1480,6 +1523,7 @@ namespace search
 
         const nnue::Network *net_{nullptr};
         std::unique_ptr<NnueEntry[]> nnueStack_;
+        std::unique_ptr<nnue::FinnyTable> finny_;
         int nnuePly_{0};
     };
 

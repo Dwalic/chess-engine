@@ -310,6 +310,19 @@ assert in debug builds or accumulate in int64.
 - **King buckets (HalfKA-lite):** use 4–8 input buckets chosen by the own king's square,
   mirrored horizontally. This needs a refresh on bucket changes; a "Finny table" cache is
   the advanced version. It is the closest step towards Stockfish's real input features.
+
+  **Implemented as option 2 (`nets/nn_hka512_v1.nnue`, feature set 2):** 8 buckets of the
+  own king's square (rank-flipped for Black), mirrored so the king is always on files a–d.
+  Bucket layout (relative rank 1: a/h = 0, b/g = 1, c/f = 2, d/e = 3; rank 2: a,b,g,h = 4,
+  c–f = 5; ranks 3–4 = 6; ranks 5–8 = 7). Inputs = 768 × 8 = 6144 → 512 × 2 → SCReLU → 1,
+  same quantisation as option 1. In the engine each perspective is updated lazily on its
+  own; a king move that changes its own (bucket, mirror) key rebuilds that perspective at
+  once from a per-(perspective, key) finny table (only pieces that differ from the cached
+  board are added / removed). Option 1 nets still load (key is always 0). Training:
+  `tools/nnue/train_hka.py` (factoriser: shared 768-row weights added to every bucket,
+  merged at export, positions packed 35 B each on the GPU), `export_hka.py`,
+  `check_quant_hka.py`; data streamed with the same converter pipe
+  (`zstd -dc … | convert_lichess all.bin 0.6 7`). Test: ctest `chess_nnue_hka`.
 - **Hidden layers:** `512 → 16 → 32 → 1`, like Stockfish, with a speed versus strength
   comparison.
 - **Ablations** (§6): hidden size 128 vs 256 vs 512, data size 5M vs 20M vs 50M,
