@@ -58,9 +58,8 @@ namespace search
     inline constexpr bool kMoveClassifiersDefault = false;
 
     // Fixed search depth for the position before the move (the position
-    // after a non-best move is searched one ply less). Depth 12 takes about
-    // 50-300 ms per search in a Release build.
-    inline constexpr int kClassifyDepth = 12;
+    // after a non-best move is searched one ply less).
+    inline constexpr int kClassifyDepth = 6;
 
     // Safety cap per search. Only reached in unusual positions; the result
     // of the deepest finished iteration is then used.

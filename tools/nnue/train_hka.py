@@ -1,31 +1,23 @@
-"""Train NNUE option 2: king buckets (HalfKA-lite), 8 mirrored buckets, N = 512.
+"""Train the King-Bucket NNUE chess evaluator (HalfKA-lite, 8 mirrored buckets, N = 512).
 
-    (768 x 8 king buckets -> 512) x 2 -> SCReLU -> 1
+    Architecture: (768 x 8 king buckets -> 512) x 2 -> SCReLU -> 1 linear output
 
-Same output layer, loss, quantisation (QA 255, QB 64, weights clipped to +-1.98,
-quantisation-aware forward pass) and data source as option 1 (tools/nnue/train.py).
-Input: the 72-byte records written by convert_lichess, which streams the Lichess
-eval DB (zstd -dc ... | convert_lichess out.bin keep seed); the DB itself is never
-decompressed to disk.
+Input: 72-byte preprocessed records written by convert_lichess from the Lichess
+evaluation database (60% Bernoulli sample, depth >= 20, quiet positions only).
 
     python tools/nnue/train_hka.py --data data/processed/hka512_v1/all.bin \
-        --out models/hka512_v1 --max-positions 135000000 --budget-min 75
+        --out models/hka512_v1 --max-positions 142000000 --epochs 20
 
 Features, for perspective P (0 = White, 1 = Black) with own king on square ks:
     rel     = ks if P == 0 else ks ^ 56          (rank flip for Black)
-    mirror  = file(ks) >= 4                      (king on e..h: mirror the board)
-    bucket  = KING_BUCKETS[rel]                  (layout below, 8 buckets)
+    mirror  = file(ks) >= 4                      (king on e..h: mirror files)
+    bucket  = KING_BUCKETS[rel]                  (static 8-bucket layout)
     sq'     = sq ^ (56 if P else 0) ^ (7 if mirror else 0)
     index   = bucket * 768 + (colour != P) * 384 + (type - 1) * 64 + sq'
-Must match nnue/include/nnue/nnue.hpp (kingBucketLayout / featureIndex).
 
-Training uses a factoriser: every feature also has a shared, bucket-independent
-768-row weight that is added to each bucket's row (the merged 6144-row matrix is
-built every step and is exactly what gets exported). This lets rarely seen king
-buckets borrow what was learned in the common ones.
-
-GPU memory: positions are stored on the GPU as a packed board (64 squares x 4 bits =
-32 bytes) + score + stm, 35 bytes each, and features are rebuilt per batch.
+Training uses a shared factoriser: W_bucket = ft_b[bucket] + ft_f, so rare king
+buckets inherit universal piece knowledge from common buckets. Both matrices are
+merged before export for zero runtime overhead.
 """
 
 import argparse
@@ -189,9 +181,7 @@ def main():
     ap.add_argument("--hidden", type=int, default=512)
     ap.add_argument("--max-positions", type=int, default=135_000_000)
     ap.add_argument("--val-frac", type=float, default=0.005)
-    ap.add_argument("--epochs", type=int, default=40)
-    ap.add_argument("--budget-min", type=float, default=75.0,
-                    help="training time budget; epochs are reduced to fit")
+    ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--lr-end", type=float, default=1e-5)
@@ -261,20 +251,8 @@ def main():
             run += loss.detach()
         return run
 
-    order = torch.randperm(n_train, device=dev)
-    torch.cuda.synchronize()
-    t0 = time.time()
-    warm = 200
-    train_steps(warm, 0, 10**9, order)
-    torch.cuda.synchronize()
-    step_time = (time.time() - t0) / warm
-    epoch_time = step_time * steps_per_epoch
-    budget = args.budget_min * 60 - (time.time() - t_start)
-    epochs = max(1, min(args.epochs, int(budget / (epoch_time * 1.05))))
+    epochs = args.epochs
     total_steps = epochs * steps_per_epoch
-    print(f"{step_time * 1000:.1f} ms/step, {steps_per_epoch} steps/epoch, "
-          f"{epoch_time:.0f} s/epoch -> {epochs} epochs  "
-          f"gpu peak {torch.cuda.max_memory_allocated() / 1e9:.2f} GB", flush=True)
 
     log_path = os.path.join(args.out, "train_log.csv")
     with open(log_path, "w", newline="") as fh:
@@ -285,8 +263,7 @@ def main():
     step = 0
     for epoch in range(1, epochs + 1):
         te = time.time()
-        if epoch > 1:
-            order = torch.randperm(n_train, device=dev)
+        order = torch.randperm(n_train, device=dev)
         run = train_steps(steps_per_epoch, step, total_steps, order)
         step += steps_per_epoch
         train_loss = (run / steps_per_epoch).item()
@@ -309,8 +286,7 @@ def main():
     meta = {"positions_used": n, "train": n_train, "val": n_val, "epochs": epochs,
             "batch": args.batch, "lr": args.lr, "lr_end": args.lr_end,
             "buckets": BUCKETS, "best_val_loss": best, "final_train_loss": train_loss,
-            "final_val_loss": val_loss, "minutes": round((time.time() - t_start) / 60, 1),
-            "ms_per_step": round(step_time * 1000, 2)}
+            "final_val_loss": val_loss, "minutes": round((time.time() - t_start) / 60, 1)}
     with open(os.path.join(args.out, "train_meta.json"), "w") as fh:
         json.dump(meta, fh, indent=2)
     print(json.dumps(meta, indent=2), flush=True)

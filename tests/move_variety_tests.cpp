@@ -102,20 +102,9 @@ namespace
         // extensions, so a root move's score equals minus the child's own
         // fixed-depth score.
         search::SearchOptions plain;
-        plain.killerMoves = false;
-        plain.historyHeuristic = false;
         plain.transpositionTable = false;
-        plain.principalVariationSearch = false;
         plain.quiescence = false;
-        plain.deltaPruning = false;
         plain.repetitionDetection = false;
-        plain.nullMove = false;
-        plain.lateMoveReductions = false;
-        plain.lateMovePruning = false;
-        plain.futilityPruning = false;
-        plain.reverseFutility = false;
-        plain.razoring = false;
-        plain.checkExtension = false;
         search::setSearchOptions(plain);
 
         constexpr int depth = 3;

@@ -334,7 +334,7 @@ namespace chess_ui
 
     std::wstring defaultNnuePath()
     {
-        const std::wstring relative = L"nets\\nn512_v1.nnue";
+        const std::wstring relative = L"nets\\nn_hka512_v1.nnue";
         std::vector<std::wstring> candidates;
 
         // The exe directory and up to four parents: a build folder such as

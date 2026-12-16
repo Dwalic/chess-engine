@@ -6,20 +6,6 @@
 #include <iterator>
 #include <vector>
 
-// AVX2 kernels for the incremental update and the output layer. They are
-// compiled with a per-function target attribute and picked at run time, so
-// they are also used when the file is built without -mavx2 (e.g. CLion's
-// Debug profile). GCC only: unoptimised builds keep the plain loops (MinGW
-// GCC does not align 32-byte stack spills, which -O0 would produce).
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
-    defined(__OPTIMIZE__)
-#include <immintrin.h>
-#define NNUE_HAVE_AVX2_KERNELS 1
-#define NNUE_AVX2 __attribute__((target("avx2")))
-#else
-#define NNUE_HAVE_AVX2_KERNELS 0
-#endif
-
 namespace nnue
 {
 
@@ -107,110 +93,6 @@ namespace nnue
                 out[i] = static_cast<std::int16_t>(out[i] + w[i]);
             }
         }
-
-        inline void subRow(std::int16_t *out, const std::int16_t *w) noexcept
-        {
-            for (int i = 0; i < Hidden; ++i)
-            {
-                out[i] = static_cast<std::int16_t>(out[i] - w[i]);
-            }
-        }
-
-#if NNUE_HAVE_AVX2_KERNELS
-        bool useAvx2() noexcept
-        {
-#if defined(__AVX2__)
-            return true;
-#else
-            static const bool supported = __builtin_cpu_supports("avx2");
-            return supported;
-#endif
-        }
-
-        // child = parent + rows(a) - rows(s) for one perspective, NA / NS
-        // rows. 16-bit lanes wrap exactly like the scalar int16 casts.
-        template <int NA, int NS>
-        NNUE_AVX2 void updateAvx2(const std::int16_t *in, std::int16_t *out,
-                                  const std::int16_t *const *a,
-                                  const std::int16_t *const *s) noexcept
-        {
-            for (int i = 0; i < Hidden; i += 16)
-            {
-                __m256i v = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(in + i));
-
-                for (int k = 0; k < NA; ++k)
-                {
-                    v = _mm256_add_epi16(
-                        v, _mm256_loadu_si256(
-                               reinterpret_cast<const __m256i *>(a[k] + i)));
-                }
-
-                for (int k = 0; k < NS; ++k)
-                {
-                    v = _mm256_sub_epi16(
-                        v, _mm256_loadu_si256(
-                               reinterpret_cast<const __m256i *>(s[k] + i)));
-                }
-
-                _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), v);
-            }
-        }
-
-        // sum_i clamp(x_i, 0, QA)^2 * w_i over both halves, exactly.
-        // x = clamp(acc) <= 255 and |w| <= 128 (checked when the network is
-        // loaded), so x * w fits in int16 (vpmullw) and madd(x * w, x) gives
-        // exact int32 pair sums. Each int32 lane collects 128 terms of at
-        // most 255 * 255 * 128 (< 2^30 in total), then the lanes are added
-        // in int64.
-        NNUE_AVX2 std::int64_t outputSumAvx2(const std::int16_t *us,
-                                             const std::int16_t *them,
-                                             const std::int16_t *w) noexcept
-        {
-            const __m256i zero = _mm256_setzero_si256();
-            const __m256i qa = _mm256_set1_epi16(QA);
-            __m256i sum0 = zero;
-            __m256i sum1 = zero;
-
-            for (int i = 0; i < Hidden; i += 16)
-            {
-                const __m256i x0 = _mm256_min_epi16(
-                    _mm256_max_epi16(
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(us + i)),
-                        zero),
-                    qa);
-                const __m256i x1 = _mm256_min_epi16(
-                    _mm256_max_epi16(
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(them + i)),
-                        zero),
-                    qa);
-                const __m256i w0 = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(w + i));
-                const __m256i w1 = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(w + Hidden + i));
-
-                sum0 = _mm256_add_epi32(
-                    sum0, _mm256_madd_epi16(_mm256_mullo_epi16(x0, w0), x0));
-                sum1 = _mm256_add_epi32(
-                    sum1, _mm256_madd_epi16(_mm256_mullo_epi16(x1, w1), x1));
-            }
-
-            const __m256i wide = _mm256_add_epi64(
-                _mm256_add_epi64(
-                    _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum0)),
-                    _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum0, 1))),
-                _mm256_add_epi64(
-                    _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum1)),
-                    _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum1, 1))));
-            const __m128i half = _mm_add_epi64(
-                _mm256_castsi256_si128(wide),
-                _mm256_extracti128_si256(wide, 1));
-
-            return _mm_cvtsi128_si64(half) + _mm_extract_epi64(half, 1);
-        }
-#endif
 
     } // namespace
 
@@ -401,24 +283,13 @@ namespace nnue
         }
     }
 
-    void FinnyTable::reset(const Network &net) noexcept
-    {
-        for (auto &side : entries)
-        {
-            for (Entry &e : side)
-            {
-                std::memcpy(e.values, net.ftBias, sizeof(net.ftBias));
-                std::memset(e.pieces, 0, sizeof(e.pieces));
-            }
-        }
-    }
-
-    void refreshPerspective(const Network &net, FinnyTable &table,
-                            int perspective, int key,
+    // Base-case refresh for one perspective:
+    //   out = ftBias + sum over every active piece of W[piece]
+    void refreshPerspective(const Network &net, int perspective, int key,
                             const std::uint64_t pieces[16],
                             std::int16_t *out) noexcept
     {
-        FinnyTable::Entry &e = table.entries[perspective][key];
+        std::memcpy(out, net.ftBias, sizeof(net.ftBias));
 
         for (int code = 1; code < 15; ++code)
         {
@@ -427,29 +298,19 @@ namespace nnue
                 continue;
             }
 
-            std::uint64_t add = pieces[code] & ~e.pieces[code];
-            std::uint64_t sub = e.pieces[code] & ~pieces[code];
+            std::uint64_t bb = pieces[code];
 
-            while (add)
+            while (bb)
             {
-                const int sq = __builtin_ctzll(add);
-                add &= add - 1;
-                addRow(e.values, row(net, code, sq, perspective, key));
+                const int sq = __builtin_ctzll(bb);
+                bb &= bb - 1;
+                addRow(out, row(net, code, sq, perspective, key));
             }
-
-            while (sub)
-            {
-                const int sq = __builtin_ctzll(sub);
-                sub &= sub - 1;
-                subRow(e.values, row(net, code, sq, perspective, key));
-            }
-
-            e.pieces[code] = pieces[code];
         }
-
-        std::memcpy(out, e.values, sizeof(e.values));
     }
 
+    // Incremental Layer-1 accumulator update:
+    //   out = in + rows(added) - rows(removed)
     void updatePerspective(const Network &net, int perspective, int key,
                            const std::int16_t *in, std::int16_t *out,
                            const std::uint16_t *added, int nAdd,
@@ -458,41 +319,6 @@ namespace nnue
         const std::int16_t *a0 = row(net, added[0], perspective, key);
         const std::int16_t *s0 = row(net, removed[0], perspective, key);
 
-#if NNUE_HAVE_AVX2_KERNELS
-        if (useAvx2())
-        {
-            const std::int16_t *a[2] = {a0, nullptr};
-            const std::int16_t *s[2] = {s0, nullptr};
-
-            if (nSub == 2)
-            {
-                s[1] = row(net, removed[1], perspective, key);
-            }
-
-            if (nAdd == 2)
-            {
-                a[1] = row(net, added[1], perspective, key);
-            }
-
-            if (nAdd == 1 && nSub == 1)
-            {
-                updateAvx2<1, 1>(in, out, a, s);
-            }
-            else if (nAdd == 1)
-            {
-                updateAvx2<1, 2>(in, out, a, s);
-            }
-            else
-            {
-                updateAvx2<2, 2>(in, out, a, s);
-            }
-
-            return;
-        }
-#endif
-
-        // One pass per case so every loop is a plain, vectorisable sum of a
-        // fixed number of rows.
         if (nAdd == 1 && nSub == 1)
         {
             for (int i = 0; i < Hidden; ++i)
@@ -535,41 +361,21 @@ namespace nnue
         }
     }
 
+    // Output layer: SCReLU activation clamp(acc, 0, QA)^2 followed by
+    // weighted sum y_hat = sum(v_j * a_j) + bias, scaled to centipawns.
     int evaluate(const Network &net, const Accumulator &acc, int stm) noexcept
     {
-        // Each term is at most 255 * 255 * 127 (about 8.3M), so blocks of 128
-        // terms are summed in int32 and the blocks in int64: no overflow even
-        // in the worst case.
-        constexpr int Block = 128;
         std::int64_t total = 0;
-
-#if NNUE_HAVE_AVX2_KERNELS
-        if (useAvx2())
-        {
-            total = outputSumAvx2(acc.values[stm], acc.values[stm ^ 1],
-                                  net.outWeights);
-            const std::int64_t output = total / QA + net.outBias;
-            return static_cast<int>(output * Scale / (QA * QB));
-        }
-#endif
 
         for (int side = 0; side < 2; ++side)
         {
             const std::int16_t *a = acc.values[side == 0 ? stm : stm ^ 1];
             const std::int16_t *w = net.outWeights + side * Hidden;
 
-            for (int start = 0; start < Hidden; start += Block)
+            for (int i = 0; i < Hidden; ++i)
             {
-                std::int32_t sum = 0;
-
-                for (int i = start; i < start + Block; ++i)
-                {
-                    const std::int32_t x =
-                        std::clamp<std::int32_t>(a[i], 0, QA);
-                    sum += (x * w[i]) * x;
-                }
-
-                total += sum;
+                const std::int32_t x = std::clamp<std::int32_t>(a[i], 0, QA);
+                total += static_cast<std::int64_t>(x * x) * w[i];
             }
         }
 

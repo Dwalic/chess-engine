@@ -337,31 +337,6 @@ namespace search
             return board.psqForSideToMove();
         }
 
-        // Late move reduction table: 0.75 + ln(depth) * ln(move number) /
-        // 2.25 plies (move number counts from 1), truncated.
-        struct LmrTable
-        {
-            int r[64][64]{};
-
-            LmrTable()
-            {
-                for (int d = 1; d < 64; ++d)
-                {
-                    for (int m = 1; m < 64; ++m)
-                    {
-                        r[d][m] = static_cast<int>(
-                            0.75 + std::log(d) * std::log(m) / 2.25);
-                    }
-                }
-            }
-        };
-
-        const LmrTable &lmrTable()
-        {
-            static const LmrTable table;
-            return table;
-        }
-
         inline int staticScore(
             SearchBoard &board,
             bool inCheck,
@@ -381,18 +356,13 @@ namespace search
             return evaluateBoard(board);
         }
 
-        // Negamax with alpha-beta on one SearchBoard, changed in place with
-        // make/unmake. With every SearchOptions feature switched off it
-        // visits exactly the nodes of the original copy-per-node search,
-        // in the same order:
-        //   - terminal check first (no legal move: mate or stalemate),
-        //     then the fifty-move rule, then the static evaluation
-        //   - interior nodes try the legal moves in the original order
-        //     (captures / promotions by key, then quiet moves)
-        // The optional features (all on by default) are the usual ones:
-        // transposition table (+ hash move first), killer moves and history
-        // heuristic for quiet move ordering, principal variation search,
-        // quiescence search on captures and repetition detection.
+        // Classical adversarial search on one SearchBoard updated in place
+        // via make()/unmake():
+        //   - Iterative Deepening Negamax with Alpha-Beta pruning
+        //   - Transposition Table (Zobrist hash cache + best-move ordering)
+        //   - Capture / promotion move ordering
+        //   - Quiescence Search at leaves (matches quiet NNUE training data)
+        //   - Repetition detection & fifty-move rule
         class Searcher
         {
         public:
@@ -420,8 +390,8 @@ namespace search
                 }
             }
 
-            // One full-width root search at a fixed depth over moves
-            // (already ordered). Leaves result untouched if aborted.
+            // One root search at a fixed depth over ordered root moves.
+            // Leaves result untouched if aborted by time/stop limit.
             void searchRoot(
                 const std::vector<Move> &moves,
                 int depth,
@@ -430,34 +400,14 @@ namespace search
                 int alpha = -Infinity;
                 const int beta = Infinity;
 
-                rootDepth_ = depth;
-                evalStack_[0] = NoEval;
-
                 Move bestMove = moves.front();
                 int bestScore = -Infinity;
-                bool first = true;
 
                 for (const Move &move : moves)
                 {
                     const SearchBoard::Undo undo = board_.make(move);
-                    int score;
-
-                    if (first || !options_.principalVariationSearch)
-                    {
-                        score = -negamax(depth - 1, -beta, -alpha, 1);
-                    }
-                    else
-                    {
-                        score = -negamax(depth - 1, -alpha - 1, -alpha, 1);
-
-                        if (score > alpha && !context_.aborted)
-                        {
-                            score = -negamax(depth - 1, -beta, -alpha, 1);
-                        }
-                    }
-
+                    const int score = -negamax(depth - 1, -beta, -alpha, 1);
                     board_.unmake(move, undo);
-                    first = false;
 
                     if (context_.aborted)
                     {
@@ -482,21 +432,14 @@ namespace search
                 result.depth = depth;
             }
 
-            // Move variety: the root moves that score >= threshold at this
-            // depth. bestMove is always included without a search; every
-            // other move gets one null-window search (threshold - 1,
-            // threshold), the same call as a PVS scout at the root, so the
-            // answer "score >= threshold" is exact for this search. Returns
-            // an empty list if aborted (stop flag / deadline).
+            // Move variety: returns root moves scoring >= threshold at this
+            // depth. Returns an empty list if aborted.
             std::vector<Move> varietyCandidates(
                 const std::vector<Move> &moves,
                 int depth,
                 int threshold,
                 const Move &bestMove)
             {
-                rootDepth_ = depth;
-                evalStack_[0] = NoEval;
-
                 std::vector<Move> candidates{bestMove};
 
                 for (const Move &move : moves)
@@ -526,8 +469,9 @@ namespace search
             }
 
         private:
-            int negamax(int depth, int alpha, int beta, int ply,
-                        bool allowNull = true)
+            // Negamax with Alpha-Beta pruning:
+            //   score(s) = max_{m in Moves(s)} (-negamax(child(s, m), -beta, -alpha))
+            int negamax(int depth, int alpha, int beta, int ply)
             {
                 if (depth <= 0 && options_.quiescence)
                 {
@@ -554,11 +498,11 @@ namespace search
                     return 0; // Draw by repetition.
                 }
 
-                const bool pvNode = beta - alpha > 1;
                 const int alphaOriginal = alpha;
                 Move hashMove{};
                 bool haveHashMove = false;
 
+                // Transposition table lookup: reuse cached score or best move.
                 if (options_.transpositionTable)
                 {
                     if (const TTEntry *entry = tt_.probe(board_.key()))
@@ -584,216 +528,15 @@ namespace search
                     }
                 }
 
-                // Static evaluation, only needed by the pruning below (and
-                // meaningless in check). "Improving": better than two
-                // plies ago, i.e. after our own previous move.
-                int staticEval = NoEval;
-
-                if (!inCheck && selective_)
-                {
-                    staticEval = evaluateBoard(board_);
-                }
-
-                evalStack_[ply] = staticEval;
-
-                const bool improving = staticEval != NoEval && ply >= 2 &&
-                                       evalStack_[ply - 2] != NoEval &&
-                                       staticEval > evalStack_[ply - 2];
-
-                // Whole-node pruning (non-PV, not in check, no mate bounds).
-                if (!pvNode && staticEval != NoEval &&
-                    beta < MateThreshold && beta > -MateThreshold)
-                {
-                    // Reverse futility: so far above beta that it stays
-                    // there even after a margin per remaining ply.
-                    if (options_.reverseFutility && depth <= 7 &&
-                        staticEval - (improving ? 70 : 90) * depth >= beta)
-                    {
-                        return staticEval;
-                    }
-
-                    // Razoring: hopelessly below alpha; let the quiescence
-                    // search confirm it.
-                    if (options_.razoring && options_.quiescence &&
-                        depth <= 3 && staticEval + 250 * depth < alpha)
-                    {
-                        const int score = quiesce(alpha, alpha + 1, ply);
-
-                        if (context_.aborted)
-                        {
-                            return 0;
-                        }
-
-                        if (score <= alpha)
-                        {
-                            return score;
-                        }
-                    }
-
-                    // Null move pruning.
-                    if (options_.nullMove && allowNull && depth >= 3 &&
-                        staticEval >= beta && board_.hasNonPawnMaterial())
-                    {
-                        const int r = 3 + depth / 4 +
-                                      std::min((staticEval - beta) / 200, 3);
-
-                        const SearchBoard::NullUndo undo = board_.makeNull();
-                        int score = -negamax(depth - 1 - r, -beta, -beta + 1,
-                                             ply + 1, false);
-                        board_.unmakeNull(undo);
-
-                        if (context_.aborted)
-                        {
-                            return 0;
-                        }
-
-                        if (score >= beta)
-                        {
-                            if (score >= MateThreshold)
-                            {
-                                score = beta; // Unproven mate: just a cut.
-                            }
-
-                            if (depth < 10)
-                            {
-                                return score;
-                            }
-
-                            // Deep nodes: verify with a reduced normal
-                            // search (no null move) against zugzwang.
-                            const int verified =
-                                negamax(depth - r, beta - 1, beta, ply, false);
-
-                            if (context_.aborted)
-                            {
-                                return 0;
-                            }
-
-                            if (verified >= beta)
-                            {
-                                return score;
-                            }
-                        }
-                    }
-                }
-
                 int best = -Infinity;
                 Move bestMove{};
                 int legalMoves = 0;
-                int quietMoves = 0;
 
-                // Per-move pruning of quiet moves (non-PV, not in check).
-                const bool lateMovePrune = options_.lateMovePruning &&
-                                           !pvNode && !inCheck && depth <= 7;
-                const int lateMoveLimit =
-                    improving ? 3 + depth * depth : (3 + depth * depth) / 2;
-                const bool futile = options_.futilityPruning && !pvNode &&
-                                    staticEval != NoEval && depth <= 6 &&
-                                    staticEval + 100 + 100 * depth <= alpha;
-                const bool wantGivesCheck =
-                    options_.checkExtension || options_.lateMoveReductions ||
-                    lateMovePrune || futile;
-                const int side = board_.sideToMove();
-
-                // Search one (legal, pseudo-legal checked) move. Returns
-                // true on a beta cutoff.
-                const auto tryMove = [&](const Move &move, bool quiet,
-                                         bool killer)
+                // Evaluate one legal move. Returns true on an alpha-beta cutoff.
+                const auto tryMove = [&](const Move &move)
                 {
-                    // Never prune the first move, nor while every move so
-                    // far loses to a mate; moves that give check are kept.
-                    const bool prunable =
-                        quiet && legalMoves > 0 && best > -MateThreshold &&
-                        (futile ||
-                         (lateMovePrune && quietMoves >= lateMoveLimit));
-
                     const SearchBoard::Undo undo = board_.make(move);
-                    const bool givesCheck =
-                        wantGivesCheck && board_.inCheck();
-
-                    if (prunable && !givesCheck)
-                    {
-                        board_.unmake(move, undo);
-                        ++quietMoves;
-                        return false;
-                    }
-
-                    if (quiet)
-                    {
-                        ++quietMoves;
-                    }
-
-                    const bool extend = options_.checkExtension &&
-                                        givesCheck && ply < 2 * rootDepth_;
-                    const int newDepth = depth - 1 + (extend ? 1 : 0);
-
-                    int reduction = 0;
-
-                    if (options_.lateMoveReductions && quiet && depth >= 3 &&
-                        legalMoves >= (pvNode ? 3 : 2) && !inCheck &&
-                        !givesCheck)
-                    {
-                        reduction = lmrTable()
-                                        .r[std::min(depth, 63)]
-                                          [std::min(legalMoves + 1, 63)];
-
-                        if (pvNode)
-                        {
-                            --reduction;
-                        }
-
-                        if (killer)
-                        {
-                            --reduction;
-                        }
-
-                        // Quiet moves with a good cutoff record are
-                        // reduced less.
-                        if (options_.historyHeuristic &&
-                            history_[side][move.from][move.to] >
-                                HistoryLimit / 8)
-                        {
-                            --reduction;
-                        }
-
-                        reduction = std::clamp(reduction, 0, newDepth - 1);
-                    }
-
-                    int score = 0;
-
-                    if (legalMoves == 0)
-                    {
-                        score = -negamax(newDepth, -beta, -alpha, ply + 1);
-                    }
-                    else
-                    {
-                        bool fullDepth = true;
-
-                        if (reduction > 0)
-                        {
-                            score = -negamax(newDepth - reduction, -alpha - 1,
-                                             -alpha, ply + 1);
-                            fullDepth = score > alpha && !context_.aborted;
-                        }
-
-                        if (fullDepth && !options_.principalVariationSearch)
-                        {
-                            score = -negamax(newDepth, -beta, -alpha, ply + 1);
-                        }
-                        else if (fullDepth)
-                        {
-                            score = -negamax(newDepth, -alpha - 1, -alpha,
-                                             ply + 1);
-
-                            if (score > alpha && score < beta &&
-                                !context_.aborted)
-                            {
-                                score =
-                                    -negamax(newDepth, -beta, -alpha, ply + 1);
-                            }
-                        }
-                    }
-
+                    const int score = -negamax(depth - 1, -beta, -alpha, ply + 1);
                     board_.unmake(move, undo);
                     ++legalMoves;
 
@@ -813,26 +556,16 @@ namespace search
                         alpha = score;
                     }
 
-                    if (alpha < beta)
-                    {
-                        return false;
-                    }
-
-                    if (quiet)
-                    {
-                        rememberQuietCutoff(move, depth, ply);
-                    }
-
-                    return true;
+                    return alpha >= beta;
                 };
 
-                // Stage 0: the hash move.
+                // Stage 0: cached best move from the transposition table.
                 if (haveHashMove)
                 {
                     if (board_.isPseudoLegal(hashMove, inCheck) &&
                         board_.isLegal(hashMove, inCheck))
                     {
-                        if (tryMove(hashMove, board_.isQuiet(hashMove), false))
+                        if (tryMove(hashMove))
                         {
                             return finish(best, bestMove, depth, ply,
                                           BoundLower);
@@ -846,8 +579,7 @@ namespace search
 
                 MoveList list;
 
-                // Stage 1: captures / en passant / promotions, most
-                // valuable victim first.
+                // Stage 1: captures, en passant, and promotions (strongest first).
                 board_.generateNoisy(list);
                 sortByKey(list);
 
@@ -861,71 +593,27 @@ namespace search
                         continue;
                     }
 
-                    if (tryMove(move, false, false))
+                    if (tryMove(move))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
                 }
 
-                // Stage 2: killer moves (quiet moves that caused a cutoff
-                // at this ply elsewhere in the tree).
-                Move killers[2]{};
-                int killerCount = 0;
-
-                if (options_.killerMoves)
-                {
-                    for (const Move &killer : killers_[ply])
-                    {
-                        if (killer.from == chess::NoSquare ||
-                            (haveHashMove && killer == hashMove) ||
-                            !board_.isQuiet(killer) ||
-                            !board_.isPseudoLegal(killer, inCheck) ||
-                            !board_.isLegal(killer, inCheck))
-                        {
-                            continue;
-                        }
-
-                        killers[killerCount++] = killer;
-
-                        if (tryMove(killer, true, true))
-                        {
-                            return finish(best, bestMove, depth, ply,
-                                          BoundLower);
-                        }
-                    }
-                }
-
-                // Stage 3: the remaining quiet moves, by history score
-                // (generation order when the history heuristic is off).
+                // Stage 2: remaining quiet moves.
                 list.count = 0;
                 board_.generateQuiet(list, inCheck);
-
-                if (options_.historyHeuristic)
-                {
-
-                    for (int i = 0; i < list.count; ++i)
-                    {
-                        list.keys[i] =
-                            history_[side][list.moves[i].from]
-                                    [list.moves[i].to];
-                    }
-
-                    sortByKey(list);
-                }
 
                 for (int i = 0; i < list.count; ++i)
                 {
                     const Move &move = list.moves[i];
 
                     if ((haveHashMove && move == hashMove) ||
-                        (killerCount > 0 && move == killers[0]) ||
-                        (killerCount > 1 && move == killers[1]) ||
                         !board_.isLegal(move, inCheck))
                     {
                         continue;
                     }
 
-                    if (tryMove(move, true, false))
+                    if (tryMove(move))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
@@ -933,7 +621,7 @@ namespace search
 
                 if (legalMoves == 0)
                 {
-                    // Checkmated: the earlier (smaller ply) the worse.
+                    // Checkmated: shorter mates score worse (MateScore - ply).
                     return inCheck ? -(MateScore - ply) : 0;
                 }
 
@@ -941,13 +629,9 @@ namespace search
                               best > alphaOriginal ? BoundExact : BoundUpper);
             }
 
-            // Quiescence search: at the horizon, keep searching captures
-            // (and promotions) until the position is quiet, so the static
-            // evaluation is not taken in the middle of an exchange. The
-            // side to move may also "stand pat" on the static evaluation.
-            // In check every legal move is searched (no standing pat), so
-            // mates are still found; stalemate and the fifty-move rule are
-            // detected as at a normal leaf.
+            // Quiescence search: at depth 0, keep searching captures and
+            // promotions until the board is quiet (fixes the horizon effect
+            // and matches our quiet-only NNUE training dataset).
             int quiesce(int alpha, int beta, int ply)
             {
                 ++context_.nodes;
@@ -971,6 +655,8 @@ namespace search
 
                 int best = -Infinity;
 
+                // Stand pat: when not in check, the side to move may decline
+                // captures and accept the current static board evaluation.
                 if (!inCheck)
                 {
                     if (!board_.hasLegalMove(false))
@@ -1011,12 +697,6 @@ namespace search
                     for (int i = 0; i < list.count; ++i)
                     {
                         const Move &move = list.moves[i];
-
-                        if (!inCheck && options_.deltaPruning &&
-                            !worthSearching(move, best, alpha))
-                        {
-                            continue;
-                        }
 
                         if (!board_.isLegal(move, inCheck))
                         {
@@ -1059,40 +739,6 @@ namespace search
                 return best;
             }
 
-            // Delta pruning for quiescence (not in check): skip a capture
-            // that can not raise alpha even if it wins the captured piece
-            // outright, and skip under-promotions. The static evaluation
-            // can change by at most victim * 110% (the best square weight)
-            // plus 20% of the moving piece (weights are 90%..110%), plus
-            // queen minus pawn for a promotion; anything the opponent does
-            // afterwards only lowers it (they can stand pat), except when
-            // the capture gives check, which this ignores.
-            bool worthSearching(const Move &move, int standPat,
-                                int alpha) const
-            {
-                int gain = 180; // 20% of a queen, the largest mover.
-
-                if (move.type == MoveType::Promotion)
-                {
-                    if (move.promotion != PieceType::Queen)
-                    {
-                        return false;
-                    }
-
-                    gain += valueOf(PieceType::Queen) * 110 / 100 -
-                            valueOf(PieceType::Pawn) * 90 / 100;
-                }
-
-                const PieceType victim =
-                    move.type == MoveType::EnPassant
-                        ? PieceType::Pawn
-                        : board_.mirror().pieceAt(move.to).type;
-
-                gain += valueOf(victim) * 110 / 100;
-
-                return standPat + gain > alpha;
-            }
-
             int finish(int best, const Move &bestMove, int depth, int ply,
                        Bound bound)
             {
@@ -1107,59 +753,10 @@ namespace search
                 return best;
             }
 
-            void rememberQuietCutoff(const Move &move, int depth, int ply)
-            {
-                if (options_.killerMoves && !(killers_[ply][0] == move))
-                {
-                    killers_[ply][1] = killers_[ply][0];
-                    killers_[ply][0] = move;
-                }
-
-                if (options_.historyHeuristic)
-                {
-                    int &entry =
-                        history_[board_.sideToMove()][move.from][move.to];
-                    entry += depth * depth;
-
-                    if (entry > HistoryLimit)
-                    {
-                        // Keep the scores bounded (and recent cutoffs
-                        // weighted more) by halving the whole table.
-                        for (auto &side : history_)
-                        {
-                            for (auto &from : side)
-                            {
-                                for (int &value : from)
-                                {
-                                    value /= 2;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            static constexpr int HistoryLimit = 1 << 20;
-
-            // Static evaluation not computed (in check, or not needed).
-            static constexpr int NoEval = -Infinity;
-
             SearchBoard board_;
             SearchContext &context_;
             const SearchOptions options_;
             TranspositionTable &tt_;
-
-            // Any pruning that needs the static evaluation of a node?
-            const bool selective_ =
-                options_.reverseFutility || options_.razoring ||
-                options_.nullMove || options_.futilityPruning ||
-                options_.lateMovePruning;
-
-            int rootDepth_{1};
-            int evalStack_[MaxPly + 1]{};
-
-            Move killers_[MaxPly][2]{};
-            int history_[2][64][64]{};
         };
 
         // Legal root moves, ordered; fills in the mate/stalemate result

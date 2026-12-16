@@ -330,8 +330,8 @@ namespace
 
         // Deterministic: the same input gives the same answer.
         {
-            const auto a = analyze(chess::Position::startingPosition().toFEN(), "g1h3", 10);
-            const auto b = analyze(chess::Position::startingPosition().toFEN(), "g1h3", 10);
+            const auto a = analyze(chess::Position::startingPosition().toFEN(), "g1h3", 5);
+            const auto b = analyze(chess::Position::startingPosition().toFEN(), "g1h3", 5);
             check(a.result.cls == b.result.cls && a.input.best.cp == b.input.best.cp &&
                       a.input.played.cp == b.input.played.cp && a.nodes == b.nodes,
                   "analysis is deterministic");

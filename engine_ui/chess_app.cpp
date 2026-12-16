@@ -3527,7 +3527,7 @@ namespace chess_ui
 
                 const std::wstring detail =
                     net.empty()
-                        ? std::wstring(L"nets/nn512_v1.nnue was not found next to "
+                        ? std::wstring(L"nets/nn_hka512_v1.nnue was not found next to "
                                        L"chess_engine.exe or in its parent folders.")
                         : L"Net: " + net + L"\n\nEngine said:\n" + toWide(info);
                 const std::wstring message =

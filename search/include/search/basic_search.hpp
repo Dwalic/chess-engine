@@ -150,92 +150,21 @@ namespace search
     // Largest accepted MoveVarietyCp.
     inline constexpr int MaxMoveVarietyCp = 50;
 
-    // Search features (not evaluation). All on by default; each one can be
-    // switched off (UCI setoption) to measure what it is worth. With all of
-    // them off the search is the plain fixed-depth alpha-beta and returns
-    // exactly the same moves, scores and node counts as the original
-    // basic search. UCI names: KillerMoves, HistoryHeuristic,
-    // TranspositionTable, PVS, Quiescence, DeltaPruning,
-    // RepetitionDetection, NullMove, LMR, LateMovePruning, Futility,
-    // ReverseFutility, Razoring (the only one off by default),
-    // CheckExtension.
+    // Core adversarial search features (all on by default). With all of them
+    // off the search is plain fixed-depth negamax + alpha-beta.
     struct SearchOptions
     {
-        // Killer moves: quiet moves that caused a cutoff at the same ply
-        // are tried right after the captures.
-        bool killerMoves{true};
-
-        // History heuristic: remaining quiet moves ordered by how often
-        // they caused cutoffs.
-        bool historyHeuristic{true};
-
-        // Transposition table (Zobrist keys): reuses results of positions
-        // reached again and tries the stored best move first.
+        // Transposition table (Zobrist keys): caches evaluated positions and
+        // tries the stored best move first.
         bool transpositionTable{true};
 
-        // Principal variation search: null-window search for all but the
-        // first move, re-searched only when it beats alpha.
-        bool principalVariationSearch{true};
-
-        // Quiescence search: captures (and promotions, and every move when
-        // in check) are searched past the horizon until the position is
-        // quiet, with stand-pat on the static evaluation.
+        // Quiescence search: keeps searching captures and promotions past
+        // depth 0 until the position is quiet (avoids the horizon effect and
+        // matches our quiet NNUE training data).
         bool quiescence{true};
 
-        // Delta pruning inside the quiescence search: captures that can
-        // not raise alpha even when winning the piece outright, and
-        // under-promotions, are skipped.
-        bool deltaPruning{true};
-
-        // Draw by repetition: a position seen before since the last
-        // capture or pawn move (in the game or the search) scores 0.
+        // Draw by repetition: a repeated position scores 0.
         bool repetitionDetection{true};
-
-        // ---- Selective search (pruning / reductions / extensions). These
-        // change the result of a fixed-depth search (that is the point:
-        // far fewer nodes per depth). None of them is used at the root,
-        // in PV nodes (except LMR and the check extension) or in check.
-
-        // Null move pruning: give the opponent a free move and search with
-        // depth reduced by R = 3 + depth / 4 (+ up to 3 more when the
-        // static evaluation is far above beta); if that still fails high,
-        // cut. Never twice in a row, never without a knight, bishop, rook
-        // or queen for the side to move (zugzwang guard), and verified by
-        // a reduced normal search at depth >= 10.
-        bool nullMove{true};
-
-        // Late move reductions: quiet moves late in the list (not
-        // captures, promotions, killers in PV, checks or evasions) are
-        // searched with a reduced depth from a log(depth) * log(move
-        // number) table, and re-searched at full depth if they beat alpha.
-        bool lateMoveReductions{true};
-
-        // Late move pruning: at depth <= 7 in non-PV nodes, quiet non-check
-        // moves after the first 3 + depth^2 (halved when the static eval
-        // is not improving) are skipped.
-        bool lateMovePruning{true};
-
-        // Futility pruning: at depth <= 6 in non-PV nodes, quiet non-check
-        // moves are skipped when static eval + 100 + 100 * depth can not
-        // reach alpha.
-        bool futilityPruning{true};
-
-        // Reverse futility (static null move) pruning: at depth <= 7 in
-        // non-PV nodes, return the static eval when it beats beta by
-        // 90 * depth (70 * depth when improving).
-        bool reverseFutility{true};
-
-        // Razoring: at depth <= 3 in non-PV nodes, when static eval +
-        // 250 * depth is below alpha, drop into the quiescence search and
-        // return its result if it confirms the fail low. Off by default:
-        // the quiescence search has no quiet checks and delta pruning
-        // skips checking captures, so razoring missed mates (WAC.001
-        // mate in 2 at depth 7). Kept as an option for testing.
-        bool razoring{false};
-
-        // Check extension: a move that gives check is searched one ply
-        // deeper (up to twice the root depth from the root).
-        bool checkExtension{true};
     };
 
     SearchOptions searchOptions();

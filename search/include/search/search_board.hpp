@@ -645,10 +645,8 @@ namespace search
             if (!nnueStack_)
             {
                 nnueStack_ = std::make_unique<NnueEntry[]>(NnueCapacity);
-                finny_ = std::make_unique<nnue::FinnyTable>();
             }
 
-            finny_->reset(*net_);
             nnuePly_ = 0;
             NnueEntry &root = nnueStack_[0];
 
@@ -656,7 +654,7 @@ namespace search
             {
                 root.key[p] = static_cast<std::uint8_t>(
                     nnue::kingKey(net_->featureSet, p, kingSquare_[p]));
-                nnue::refreshPerspective(*net_, *finny_, p, root.key[p],
+                nnue::refreshPerspective(*net_, p, root.key[p],
                                          pieces_, root.acc.values[p]);
                 root.computed[p] = true;
             }
@@ -829,7 +827,7 @@ namespace search
                     if (key != e.key[us])
                     {
                         e.key[us] = key;
-                        nnue::refreshPerspective(*net_, *finny_, us, key,
+                        nnue::refreshPerspective(*net_, us, key,
                                                  pieces_, e.acc.values[us]);
                         e.computed[us] = true;
                     }
@@ -1523,7 +1521,6 @@ namespace search
 
         const nnue::Network *net_{nullptr};
         std::unique_ptr<NnueEntry[]> nnueStack_;
-        std::unique_ptr<nnue::FinnyTable> finny_;
         int nnuePly_{0};
     };
 

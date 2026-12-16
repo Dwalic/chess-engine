@@ -1,38 +1,28 @@
 #pragma once
 
-// NNUE evaluation, options 1 and 2 of docs/NNUE_ENGINE_PLAN.md:
+// NNUE evaluation (King-Bucket HalfKA-lite & Plain 768):
 //
-//   option 1 (feature set 1): 768 plain piece-square inputs
-//   option 2 (feature set 2): 768 x 8 king buckets (HalfKA-lite, mirrored)
+//   feature set 1: 768 plain piece-square inputs
+//   feature set 2: 768 x 8 mirrored king buckets (Main Model)
 //   -> 512 x 2 (one accumulator per perspective, shared weights)
-//   -> SCReLU -> 1 output
+//   -> SCReLU -> 1 linear output
 //
 // Feature index from perspective P (0 = White, 1 = Black) of a piece with
 // colour c (0 = White, 1 = Black), type t (P N B R Q K = 1..6) on square sq
 // (a1 = 0 .. h8 = 63):
 //
-//   plain:   index = (c == P ? 0 : 384) + (t - 1) * 64 + (P == 0 ? sq : sq ^ 56)
+//   plain:        index = (c == P ? 0 : 384) + (t - 1) * 64 + (P == 0 ? sq : sq ^ 56)
+//   king buckets: rel    = P == 0 ? ks : ks ^ 56   (rank flip for Black)
+//                 mirror = file(ks) >= 4 ? 7 : 0   (king on e..h: mirror files)
+//                 bucket = kingBucketLayout[rel]
+//                 index  = bucket * 768 + (c == P ? 0 : 384) + (t - 1) * 64
+//                          + ((P == 0 ? sq : sq ^ 56) ^ mirror)
 //
-//   king buckets: let ks = square of P's own king,
-//            rel    = P == 0 ? ks : ks ^ 56        (rank flip for Black)
-//            mirror = file(ks) >= 4 ? 7 : 0         (king on e..h: flip files)
-//            bucket = kingBucketLayout[rel]
-//            index  = bucket * 768 + (c == P ? 0 : 384) + (t - 1) * 64
-//                     + ((P == 0 ? sq : sq ^ 56) ^ mirror)
-//
-//   Both are written as index = kingKey / 2 * 768 + base ^ mirror where
-//   kingKey = bucket * 2 + (mirror != 0). For plain nets kingKey is always 0,
-//   so option 1 nets behave exactly as before. When a king move changes its
-//   own side's kingKey, that perspective's accumulator is rebuilt from a
-//   per-(perspective, kingKey) cache ("finny table"): only the pieces that
-//   differ from the cached board are added / removed.
-//
-// Quantisation (all integer at inference time):
+// Quantisation (int16 inference):
 //   feature weights / bias  int16, x QA (255)
-//   output weights          int16, x QB (64), [0..N) side to move,
-//                                             [N..2N) other side
+//   output weights          int16, x QB (64), [0..N) side to move, [N..2N) opponent
 //   output bias             int32, x QA * QB
-//   eval_cp = (sum_i clamp(acc_i, 0, QA)^2 * w_i / QA + bias) * 400 / (QA*QB)
+//   eval_cp = (sum_i clamp(acc_i, 0, QA)^2 * w_i / QA + bias) * 400 / (QA * QB)
 //
 // File format (.nnue, little-endian):
 //   uint32 magic        0x45554E4E ("NNUE")
@@ -140,23 +130,6 @@ namespace nnue
                featureIndex(perspective, code, square ^ ((key & 1) * 7));
     }
 
-    // Per-thread cache for king-bucket refreshes: for every (perspective,
-    // kingKey) the accumulator half of the board last seen with that key,
-    // plus that board as piece bitboards (indexed by SearchBoard piece code).
-    struct FinnyTable
-    {
-        struct alignas(64) Entry
-        {
-            alignas(64) std::int16_t values[Hidden];
-            std::uint64_t pieces[16];
-        };
-
-        Entry entries[2][NumKingKeys];
-
-        // Every entry = bias with an empty board.
-        void reset(const Network &net) noexcept;
-    };
-
     // Reads and validates a .nnue file. Returns nullptr and sets error on
     // failure (missing file, bad magic / version / size, checksum).
     std::unique_ptr<Network> loadNetwork(const std::string &path,
@@ -181,11 +154,9 @@ namespace nnue
     void refresh(const Network &net, const std::uint8_t board[64],
                  Accumulator &acc) noexcept;
 
-    // Refresh of one perspective through the finny table: the cached entry
-    // for (perspective, key) is brought up to date with the current piece
-    // bitboards (indexed by piece code) and copied to out.
-    void refreshPerspective(const Network &net, FinnyTable &table,
-                            int perspective, int key,
+    // Base-case refresh of one perspective: out = ftBias + sum of W[piece]
+    // over every piece on the board.
+    void refreshPerspective(const Network &net, int perspective, int key,
                             const std::uint64_t pieces[16],
                             std::int16_t *out) noexcept;
 
