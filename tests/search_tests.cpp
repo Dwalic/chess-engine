@@ -473,10 +473,11 @@ void testSearchBoard()
     }
 }
 
-// Search features (killers, history, hash table, PVS, quiescence,
+// Search features (hash table + killers, quiescence + null move + LMR,
 // repetition): with all of them off the search must be exactly the original
-// basic search, and the ones that only speed up a fixed-depth alpha-beta
-// search must not change its result on these positions.
+// basic search, and the transposition table (with its hash move and killer
+// ordering), which only speeds up a fixed-depth alpha-beta search, must not
+// change its result on these positions.
 void testSearchFeatures()
 {
     const search::SearchOptions defaults = search::searchOptions();
@@ -535,9 +536,9 @@ void testSearchFeatures()
                   << fast.nodes << " nodes (" << fen << ")\n";
 
         require(plain.score == fast.score,
-                std::string("ordering/TT/PVS changed the score at ") + fen);
+                std::string("TT/killer ordering changed the score at ") + fen);
         require(fast.nodes < plain.nodes,
-                std::string("ordering/TT/PVS should search fewer nodes at ") +
+                std::string("TT/killer ordering should search fewer nodes at ") +
                     fen);
     }
 

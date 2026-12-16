@@ -7,8 +7,8 @@
 //   4. quantisation: if the trained net and the PyTorch reference positions
 //      exist, the C++ integer eval must be within 5 cp of PyTorch
 // 1-3 run for both feature sets: plain 768 (option 1) and 768 x 8 mirrored
-// king buckets (option 2, refreshed through the finny table on bucket
-// changes).
+// king buckets (option 2; a king move that changes its own king bucket
+// rebuilds that perspective from scratch).
 //
 // Usage: nnue_tests [net.nnue] [test_positions.txt]
 //   defaults: nets/nn512_v1.nnue tools/nnue/test_positions.txt (relative to
@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -91,7 +92,11 @@ namespace
         const std::size_t ftBytes =
             sizeof(std::int16_t) * nnue::Inputs * nnue::Hidden *
             nnue::bucketCount(featureSet);
-        const std::string path = "nnue_tests_tmp.nnue";
+        // Unique per process: ctest runs chess_nnue and chess_nnue_hka in
+        // parallel from the same working directory.
+        const std::string path = "nnue_tests_tmp_" +
+                                 std::to_string(std::random_device{}()) +
+                                 "_" + std::to_string(featureSet) + ".nnue";
         require(nnue::saveNetwork(*net, path), "save network");
 
         std::string error;

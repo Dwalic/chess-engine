@@ -1,7 +1,7 @@
 // Console / UCI front end for the basic search engine.
 //
 // Run without arguments it is a UCI engine (for cutechess, Arena, ...):
-//   uci, isready, ucinewgame, setoption (ignored), position, go, stop, quit
+//   uci, isready, ucinewgame, setoption, position, go, stop, quit
 //   go depth <n> | movetime <ms> | wtime/btime/winc/binc/movestogo | infinite
 //   A bare "go" searches to depth 4. Output ends with "bestmove <move>".
 //

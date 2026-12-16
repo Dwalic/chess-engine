@@ -72,7 +72,7 @@ namespace chess_ui
     // basic_search.exe next to the running executable.
     std::wstring defaultEnginePath();
 
-    // Absolute path of the NNUE net (nets/nn512_v1.nnue) used by the
+    // Absolute path of the NNUE net (nets/nn_hka512_v1.nnue) used by the
     // "Opponent: NNUE" mode, with forward slashes. Looks in the executable's
     // directory and its parents (so a build folder inside the project finds
     // <project>/nets/), then in CHESS_SOURCE_DIR when that is defined at

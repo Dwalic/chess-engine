@@ -350,17 +350,17 @@ int main(int argc, char **argv)
 
         engine.shutdown();
 
-        // 5. "Opponent: NNUE": a fresh engine loads nets/nn512_v1.nnue with
+        // 5. "Opponent: NNUE": a fresh engine loads nets/nn_hka512_v1.nnue with
         // an absolute EvalFile path (as the GUI does), must confirm it with
         // "info string NNUE network loaded" and still play legal moves. A
         // bad path must be reported as a failure, not silently accepted.
-        // Skipped when the net is not present (nets/ is not in git).
+        // Skipped when the net file is not present.
         std::cout << "NNUE opponent\n";
         const std::wstring net = chess_ui::defaultNnuePath();
 
         if (net.empty())
         {
-            std::cout << "  skipped: nets/nn512_v1.nnue not found\n";
+            std::cout << "  skipped: nets/nn_hka512_v1.nnue not found\n";
         }
         else
         {

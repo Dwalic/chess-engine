@@ -172,9 +172,10 @@ namespace nnue
         take(net->outWeights, sizeof(net->outWeights));
         take(&net->outBias, sizeof(net->outBias));
 
-        // The exporter clips output weights to +-127 (x QB = 64); the
-        // output layer relies on |w| <= 128 so that clamp(acc) * w fits in
-        // 16 bits.
+        // Training clips output weights to +-1.98, i.e. +-127 after x QB (64).
+        // Anything larger means the file did not come from that pipeline.
+        // evaluate() sums clamp(acc)^2 * w in 64 bits, so this is a sanity
+        // check, not an overflow guard.
         for (const std::int16_t w : net->outWeights)
         {
             if (w < -128 || w > 128)

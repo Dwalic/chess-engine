@@ -14,9 +14,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Release builds use AVX2 so the NNUE accumulator / output loops
-# auto-vectorise (measured about 2.6x faster NNUE search than plain SSE2; the
-# piece-square search is unchanged). -march=native was only ~10% faster than
+# Release builds use AVX2 so the plain NNUE accumulator / output loops
+# auto-vectorise with wider registers (the piece-square search is
+# unchanged). -march=native was only ~10% faster than
 # -mavx2 on the Ryzen 7600X but would make the exe CPU specific. Set
 # -DCHESS_RELEASE_ARCH= (empty) to build without it.
 set(CHESS_RELEASE_ARCH "-mavx2" CACHE STRING "Extra arch flags for Release builds")
@@ -57,8 +57,8 @@ target_include_directories(chess_nnue PUBLIC
 
 # The NNUE kernels are ~50x slower unoptimised, which made NNUE search in
 # Debug builds (CLion's default profile) crawl at ~150k nps. Optimise this
-# one small library in every configuration; nnue.cpp then also picks its
-# AVX2 kernels at run time when the CPU has AVX2 (no -mavx2 needed).
+# one small library in every configuration (nnue.cpp is plain loops that the
+# compiler vectorises; there are no hand-written SIMD kernels).
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chess_nnue PRIVATE $<$<CONFIG:Debug>:-O2>)
 endif()
@@ -133,7 +133,7 @@ target_compile_definitions(chess_engine PRIVATE
     UNICODE
     _UNICODE
     NOMINMAX
-    # Fallback location of nets/nn512_v1.nnue for "Opponent: NNUE" (the
+    # Fallback location of nets/nn_hka512_v1.nnue for "Opponent: NNUE" (the
     # app first looks next to the exe and in its parent folders).
     CHESS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )

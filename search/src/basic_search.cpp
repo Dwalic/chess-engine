@@ -360,9 +360,13 @@ namespace search
         // via make()/unmake():
         //   - Iterative Deepening Negamax with Alpha-Beta pruning
         //   - Transposition Table (Zobrist hash cache + best-move ordering)
-        //   - Capture / promotion move ordering
+        //   - Staged move ordering: hash move, captures/promotions (MVV-LVA),
+        //     killer moves, then the other quiet moves
+        //   - Null-move pruning and simple 1-ply late move reductions
         //   - Quiescence Search at leaves (matches quiet NNUE training data)
         //   - Repetition detection & fifty-move rule
+        // Killers are gated by options_.transpositionTable, null move and LMR
+        // by options_.quiescence (see SearchOptions).
         class Searcher
         {
         public:
@@ -532,7 +536,11 @@ namespace search
                 // 1. Null-Move Pruning: if we can pass our turn (give the
                 // opponent a free move) and STILL beat beta at reduced depth,
                 // this branch is already too good — prune immediately.
-                // Skipped in check, twice in a row, or in pawn-only endgames.
+                // Skipped in check, twice in a row, near mate scores, or when
+                // the side to move has only pawns (zugzwang risk: there,
+                // passing can really be better than every legal move).
+                // Reduction R = 2 + depth / 4; a mate score found after a
+                // pass is not trusted, so it returns beta instead.
                 if (options_.quiescence && allowNull && !inCheck &&
                     depth >= 3 && beta < MateThreshold &&
                     board_.hasNonPawnMaterial() &&
@@ -567,8 +575,10 @@ namespace search
                     int score = 0;
 
                     // 2. Simple Late Move Reduction (LMR): late quiet moves
-                    // that don't give check are unlikely to beat alpha —
-                    // search 1 ply shallower first, re-search if they surprise.
+                    // (5th legal move onwards, depth >= 3, neither side in
+                    // check) are unlikely to beat alpha, so they first get a
+                    // null-window search 1 ply shallower; only if that beats
+                    // alpha is the move re-searched at full depth and window.
                     const bool reduce = options_.quiescence && quiet &&
                                         depth >= 3 && legalMoves >= 4 &&
                                         !inCheck && !board_.inCheck();

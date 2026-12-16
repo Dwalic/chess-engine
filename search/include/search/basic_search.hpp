@@ -15,13 +15,16 @@
 namespace search
 {
 
-    // A deliberately simple "beginner" engine:
+    // The search engine. Evaluation is either the NNUE network (when one is
+    // loaded through EvalFile) or this piece-square fallback:
     //
     //   f(position) = sum over pieces of weight(square) * pieceValue(piece)
     //
-    // computed for White minus the same sum for Black, searched with plain
-    // negamax + alpha-beta to a fixed depth. It reuses chess::Position and
-    // chess::MoveGenerator and has no other state.
+    // computed for White minus the same sum for Black. The search is
+    // iterative-deepening negamax + alpha-beta on a SearchBoard with a
+    // transposition table, quiescence search, repetition detection, staged
+    // move ordering (hash move, MVV-LVA captures, killers), null-move pruning
+    // and simple late move reductions (see SearchOptions for the switches).
 
     // Material values in centipawns, indexed by chess::PieceType
     // (None, Pawn, Knight, Bishop, Rook, Queen, King). The king is worth 0
@@ -152,15 +155,21 @@ namespace search
 
     // Core adversarial search features (all on by default). With all of them
     // off the search is plain fixed-depth negamax + alpha-beta.
+    //
+    // The three pruning / ordering extras have no switch of their own; they
+    // ride on these two so that "everything off" still means plain alpha-beta:
+    //   transpositionTable also enables killer moves,
+    //   quiescence also enables null-move pruning and late move reductions.
     struct SearchOptions
     {
         // Transposition table (Zobrist keys): caches evaluated positions and
-        // tries the stored best move first.
+        // tries the stored best move first. Also gates killer moves.
         bool transpositionTable{true};
 
         // Quiescence search: keeps searching captures and promotions past
         // depth 0 until the position is quiet (avoids the horizon effect and
-        // matches our quiet NNUE training data).
+        // matches our quiet NNUE training data). Also gates null-move
+        // pruning and late move reductions.
         bool quiescence{true};
 
         // Draw by repetition: a repeated position scores 0.

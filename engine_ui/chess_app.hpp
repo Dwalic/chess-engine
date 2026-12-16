@@ -480,7 +480,7 @@ namespace chess_ui
         // Engine opponent state. engineGeneration_ is bumped whenever the
         // game changes under a running search so a stale answer is dropped.
         // The Opponent button cycles Human -> Basic search (piece-square
-        // eval) -> NNUE (same engine with nets/nn512_v1.nnue loaded through
+        // eval) -> NNUE (same engine with nets/nn_hka512_v1.nnue loaded through
         // EvalFile) -> Human. engineNnue_ is only true while vsEngine_ is.
         // engineNotice_ is a short error shown in the status line (for
         // example when the net failed to load); cleared on the next toggle.

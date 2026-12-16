@@ -665,9 +665,9 @@ namespace search
         // Accumulator of the current position, brought up to date lazily,
         // separately per perspective: walk back to the last computed ply,
         // then apply each recorded move as one fused parent + added -
-        // removed pass. A perspective whose king changed king bucket was
-        // already rebuilt (finny table) by make(), so a walk never crosses a
-        // king key change. Requires enableNnue().
+        // removed pass. A perspective whose king changed king key was
+        // already rebuilt from scratch by make() (marked computed), so a walk
+        // never crosses a king key change. Requires enableNnue().
         const nnue::Accumulator &nnueAccumulator() noexcept
         {
             for (int p = 0; p < 2; ++p)
@@ -813,7 +813,10 @@ namespace search
             if (net_)
             {
                 // King buckets: a king move that changes its own king key
-                // rebuilds that perspective now, from the finny table.
+                // (new bucket, or crossing the d/e mirror line) changes every
+                // feature row of that perspective, so it is rebuilt now with
+                // a full refresh (bias + one row per piece). The other
+                // perspective is still updated incrementally later.
                 NnueEntry &e = nnueStack_[nnuePly_];
                 const NnueEntry &parent = nnueStack_[nnuePly_ - 1];
                 e.key[0] = parent.key[0];
