@@ -29,7 +29,7 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 import torch.nn.functional as F
 
 RECORD = np.dtype([("f", "<u2", (32,)), ("score", "<i2"), ("stm", "u1"),
@@ -206,14 +206,14 @@ def main():
     train_idx = np.sort(shuffled[n_val:])
     del shuffled, idx
 
-    def to_gpu(sel):
+    def to_gpu(records, sel):
         m = len(sel)
         bd = torch.empty((m, 32), dtype=torch.uint8, device=dev)
         sc = torch.empty(m, dtype=torch.int16, device=dev)
         st = torch.empty(m, dtype=torch.uint8, device=dev)
         chunk = 500_000
         for i in range(0, m, chunk):
-            rec = data[sel[i:i + chunk]]
+            rec = records[sel[i:i + chunk]]
             f = torch.from_numpy(rec["f"].view(np.int16).copy()).to(dev)
             bd[i:i + len(rec)] = pack_boards(f)
             sc[i:i + len(rec)] = torch.from_numpy(rec["score"].copy()).to(dev)
@@ -221,8 +221,8 @@ def main():
             del f
         return bd, sc, st
 
-    v_boards, v_score, v_stm = to_gpu(val_idx)
-    t_boards, t_score, t_stm = to_gpu(train_idx)
+    v_boards, v_score, v_stm = to_gpu(data, val_idx)
+    t_boards, t_score, t_stm = to_gpu(data, train_idx)
     del data
     torch.cuda.empty_cache()
     n_train = len(train_idx)
