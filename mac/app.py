@@ -77,6 +77,7 @@ class Engine:
     def set_net(self, key):
         path = NETS[key]
         self.send("setoption name EvalFile value " + (path if path else "<empty>"))
+        self.send("ucinewgame")  # drop TT entries scored by the previous evaluator
         self.ready()
 
     def quit(self):
@@ -263,7 +264,7 @@ class App:
             if "flipped" in s:
                 self.flipped = bool(s["flipped"])
             if "variety" in s:
-                self.variety = max(0, min(200, int(s["variety"])))
+                self.variety = max(0, min(50, int(s["variety"])))  # engine max (MaxMoveVarietyCp)
             if "net" in s and s["net"] in NETS:
                 self.net = s["net"]
         self.maybe_start_engine()
