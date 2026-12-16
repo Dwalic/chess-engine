@@ -471,7 +471,8 @@ namespace search
         private:
             // Negamax with Alpha-Beta pruning:
             //   score(s) = max_{m in Moves(s)} (-negamax(child(s, m), -beta, -alpha))
-            int negamax(int depth, int alpha, int beta, int ply)
+            int negamax(int depth, int alpha, int beta, int ply,
+                        bool allowNull = true)
             {
                 if (depth <= 0 && options_.quiescence)
                 {
@@ -528,15 +529,61 @@ namespace search
                     }
                 }
 
+                // 1. Null-Move Pruning: if we can pass our turn (give the
+                // opponent a free move) and STILL beat beta at reduced depth,
+                // this branch is already too good — prune immediately.
+                // Skipped in check, twice in a row, or in pawn-only endgames.
+                if (options_.quiescence && allowNull && !inCheck &&
+                    depth >= 3 && beta < MateThreshold &&
+                    board_.hasNonPawnMaterial() &&
+                    evaluateBoard(board_) >= beta)
+                {
+                    const int reduction = 2 + depth / 4;
+                    const SearchBoard::NullUndo undo = board_.makeNull();
+                    const int nullScore =
+                        -negamax(depth - 1 - reduction, -beta, -beta + 1,
+                                 ply + 1, false);
+                    board_.unmakeNull(undo);
+
+                    if (context_.aborted)
+                    {
+                        return 0;
+                    }
+
+                    if (nullScore >= beta)
+                    {
+                        return nullScore >= MateThreshold ? beta : nullScore;
+                    }
+                }
+
                 int best = -Infinity;
                 Move bestMove{};
                 int legalMoves = 0;
 
                 // Evaluate one legal move. Returns true on an alpha-beta cutoff.
-                const auto tryMove = [&](const Move &move)
+                const auto tryMove = [&](const Move &move, bool quiet)
                 {
                     const SearchBoard::Undo undo = board_.make(move);
-                    const int score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+                    int score = 0;
+
+                    // 2. Simple Late Move Reduction (LMR): late quiet moves
+                    // that don't give check are unlikely to beat alpha —
+                    // search 1 ply shallower first, re-search if they surprise.
+                    const bool reduce = options_.quiescence && quiet &&
+                                        depth >= 3 && legalMoves >= 4 &&
+                                        !inCheck && !board_.inCheck();
+
+                    if (reduce)
+                    {
+                        score = -negamax(depth - 2, -alpha - 1, -alpha,
+                                         ply + 1);
+                    }
+
+                    if (!reduce || (score > alpha && !context_.aborted))
+                    {
+                        score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+                    }
+
                     board_.unmake(move, undo);
                     ++legalMoves;
 
@@ -556,7 +603,21 @@ namespace search
                         alpha = score;
                     }
 
-                    return alpha >= beta;
+                    if (alpha >= beta)
+                    {
+                        // 3. Killer Move: remember quiet moves that caused a
+                        // cutoff so sibling nodes try them right after captures.
+                        if (quiet && options_.transpositionTable &&
+                            !(killers_[ply][0] == move))
+                        {
+                            killers_[ply][1] = killers_[ply][0];
+                            killers_[ply][0] = move;
+                        }
+
+                        return true;
+                    }
+
+                    return false;
                 };
 
                 // Stage 0: cached best move from the transposition table.
@@ -565,7 +626,7 @@ namespace search
                     if (board_.isPseudoLegal(hashMove, inCheck) &&
                         board_.isLegal(hashMove, inCheck))
                     {
-                        if (tryMove(hashMove))
+                        if (tryMove(hashMove, board_.isQuiet(hashMove)))
                         {
                             return finish(best, bestMove, depth, ply,
                                           BoundLower);
@@ -593,13 +654,40 @@ namespace search
                         continue;
                     }
 
-                    if (tryMove(move))
+                    if (tryMove(move, false))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
                 }
 
-                // Stage 2: remaining quiet moves.
+                // Stage 2: killer quiet moves (saved from sibling cutoffs).
+                Move killers[2]{};
+                int killerCount = 0;
+
+                if (options_.transpositionTable)
+                {
+                    for (const Move &killer : killers_[ply])
+                    {
+                        if (killer.from == chess::NoSquare ||
+                            (haveHashMove && killer == hashMove) ||
+                            !board_.isQuiet(killer) ||
+                            !board_.isPseudoLegal(killer, inCheck) ||
+                            !board_.isLegal(killer, inCheck))
+                        {
+                            continue;
+                        }
+
+                        killers[killerCount++] = killer;
+
+                        if (tryMove(killer, true))
+                        {
+                            return finish(best, bestMove, depth, ply,
+                                          BoundLower);
+                        }
+                    }
+                }
+
+                // Stage 3: remaining quiet moves.
                 list.count = 0;
                 board_.generateQuiet(list, inCheck);
 
@@ -608,12 +696,14 @@ namespace search
                     const Move &move = list.moves[i];
 
                     if ((haveHashMove && move == hashMove) ||
+                        (killerCount > 0 && move == killers[0]) ||
+                        (killerCount > 1 && move == killers[1]) ||
                         !board_.isLegal(move, inCheck))
                     {
                         continue;
                     }
 
-                    if (tryMove(move))
+                    if (tryMove(move, true))
                     {
                         return finish(best, bestMove, depth, ply, BoundLower);
                     }
@@ -757,6 +847,7 @@ namespace search
             SearchContext &context_;
             const SearchOptions options_;
             TranspositionTable &tt_;
+            Move killers_[MaxPly][2]{};
         };
 
         // Legal root moves, ordered; fills in the mate/stalemate result
