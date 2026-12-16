@@ -6,8 +6,8 @@ The opening book does two things:
    is labelled *book* and is not judged by the engine (see
    [07_move_classifier.md](07_move_classifier.md)).
 2. It names the opening of the current game ("C60 Ruy Lopez", …). The chess app shows
-   this name in a strip under the Moves header, and the UCI `MoveClassifiers` output
-   appends it.
+   this name in a strip under the Moves header, the UCI `MoveClassifiers` output
+   appends it, and the macOS browser GUI shows the name it reads from that output.
 
 The book is **not** used by the search to pick moves. `basic_search` never plays "from
 the book"; the engine always searches.
@@ -215,9 +215,9 @@ is built **once, on the first call**, and C++ guarantees that this is thread saf
   so that the first move does not pay for it.
 * **UCI engine:** the book is built lazily, the first time a `position` command is handled
   with `MoveClassifiers` on (that is the only place UCI uses it).
-* Build time: about 90 ms was measured when the feature was written; the test prints
-  the actual time (`book: N lines, M positions, 0 bad lines, built in X ms`). Not
-  re-measured for this document.
+* Build time: the test prints it (`book: N lines, M positions, 0 bad lines, built in
+  X ms`). The run for this document printed `book: 3865 lines, 7982 positions, 0 bad
+  lines, built in 48 ms` (Release build).
 
 ### Pass 1 – play every line
 
@@ -351,7 +351,7 @@ The badge is the same brown disc with a white open book that is used for the *bo
 label (colour RGB 168, 136, 101; see [07](07_move_classifier.md)). With Classify on, book
 moves also get that badge on the board square and in the move list.
 
-### 9.2 UCI output
+### 9.2 UCI output (also used by the macOS browser GUI)
 
 With `MoveClassifiers` on:
 
@@ -363,6 +363,12 @@ info string classify move f1b5 class book rule opening-book searches 0 opening C
 After leaving book the line has an eval label and still ends with
 ` opening <ECO> <name>` of the last book position. If no book position was reached, the
 ` opening …` part is left out. There are no extra UCI options for the book.
+
+The macOS browser GUI (`mac/app.py`, see [06_gui_app.md](06_gui_app.md) §13) has no
+book code of its own. Its classifier process runs `basic_search` with `MoveClassifiers`
+on, takes `class book` as the label and the text after ` opening ` as the opening name,
+and shows that name with a small "book" tag in the strip under the Moves header. So the
+Mac page only shows an opening name for moves played while **Classify** is on.
 
 ---
 

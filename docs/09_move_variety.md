@@ -6,7 +6,7 @@ settings, same move, every game. That makes games against it repetitive.
 almost as good as the best one** ("within N centipawns"), so it plays
 different but still sound games.
 
-Everything below was checked in:
+Everything below describes branch `chess-engine-v2` and was checked in:
 
 | File | Part |
 |---|---|
@@ -178,8 +178,9 @@ Key points:
 * **Same depth** as the reported result, so all moves are compared on
   equal terms.
 * **Null-window search** `(threshold − 1, threshold)` seen from the root:
-  the child is searched with window `(−threshold, −threshold + 1)`. This is
-  the same kind of call as a PVS scout search at the root. It cannot give
+  the child is searched with window `(−threshold, −threshold + 1)`. (The
+  normal root search on this branch always uses the full window; this pass
+  is the only place the root uses a null window.) It cannot give
   the exact score of the move, but it answers *"score ≥ threshold?"*
   correctly for this search, and that is all variety needs. Such searches
   are much cheaper than full-window searches.
@@ -187,9 +188,10 @@ Key points:
   most of these scouts are quick.
 * The rule is **inclusive**: a move scoring exactly *S − N* is a
   candidate. A move scoring *S − N − 1* or less is never a candidate.
-* The same `Searcher` object is reused, with all selective search features
-  (null move, LMR, futility, ...) as set by the search options, so the yes/no
-  answer is as accurate as the search itself (not an exhaustive proof).
+* The same `Searcher` object is reused (TT, killer table), with null-move
+  pruning and LMR active whenever `Quiescence` is on (see
+  [03_search.md](03_search.md) §2.4), so the yes/no answer is as accurate as
+  the search itself (not an exhaustive proof).
 * The nodes of this pass are counted in the final `result.nodes`, but the
   `info` lines were already printed before the pass, so the GUI does not
   see them.
@@ -249,9 +251,9 @@ Note: the last `info depth` line still shows the **true best** move as
 * With variety **off**: zero cost; the search is identical (same move,
   score and node count, checked by the tests).
 * With variety **on** and a **fixed depth**: one extra null-window search
-  per non-best root move at the same depth. The earlier task report measured
-  roughly 10 ms for this pass at depth 8 (not re-measured for this
-  document).
+  per non-best root move at the same depth. Thanks to the already filled TT
+  this is usually small compared with the normal search (not measured for
+  this document).
 * With variety **on** and a **time limit**: the normal search gets 75 % of
   the time, so it is typically about one ply shallower.
 
@@ -343,7 +345,7 @@ middlegame, a pawn ending, a knights ending and a bare kings position.
 | # | Test function | What it checks |
 |---|---|---|
 | 1 | `varietyOffTests` | For each quiet FEN at depth 6: variety 0 gives **exactly** the normal search (same best move, score, node count, depth), `varietyCandidates == 0`, `trueBestMove == bestMove`. With variety 5 (seed 1) the true best move and score are unchanged and variety was applied (`varietyCandidates ≥ 1`) unless the score is a mate. |
-| 2 | `windowTests` | Switches **all** search features off (plain fixed-depth alpha-beta, so every root move can be scored exactly and independently). For each FEN at depth 3 it computes the exact score of every root move, builds the exact expected candidate set (score ≥ best − 5), then runs variety 5 with seeds 1..200 and checks: search score = exact best, true best move really is a best move, every pick is within 5 cp, the candidate count equals the exact set size, and **every expected candidate was picked at least once** over the 200 seeds. At least 2 positions must actually offer more than one candidate. Options are restored afterwards. |
+| 2 | `windowTests` | Switches all three search options off (`TranspositionTable`, `Quiescence`, `RepetitionDetection`), which also turns off killers, null move and LMR: plain fixed-depth alpha-beta, so every root move can be scored exactly and independently. For each FEN at depth 3 it computes the exact score of every root move, builds the exact expected candidate set (score ≥ best − 5), then runs variety 5 with seeds 1..200 and checks: search score = exact best, true best move really is a best move, every pick is within 5 cp, the candidate count equals the exact set size, and **every expected candidate was picked at least once** over the 200 seeds. At least 2 positions must actually offer more than one candidate. Options are restored afterwards. |
 | 3 | `mateTests` | Four positions with mate scores (Ra8# mate in 1, scholar's mate Qxf7# with many quiet alternatives, a K+R mate in 2, and Black getting mated in 2). For widths 5, 10 and 50 and seeds 1..8 the move must equal the normal best move and `varietyCandidates` must be 0. All four must really have mate scores, and the mate in 1 with variety 10 must play `a1a8`. |
 | 4 | `uciTests` | `uci` lists `option name MoveVarietyCp type spin default 0 min 0 max 50` and `option name MoveVarietySeed type spin default 0`. A full UCI session (seed 12345, width 10, six times `ucinewgame` + QGD position + `go depth 6`) run twice gives the **same bestmoves** both times. With the default settings no output line contains the word `variety`. |
 | 5 | `guiHelperTests` | Default is Off; the cycle is 0 → 5 → 10 → 0 and 7 → 0; labels `Variety: Off/5/10`; `varietyOptionCommand(5)` is `setoption name MoveVarietyCp value 5`. |
@@ -363,13 +365,13 @@ ctest --test-dir cmake-build-docs -R chess_move_variety --output-on-failure
 * **Coarse piece-square scores.** With the default evaluation (no
   `EvalFile`) many quiet moves differ by more than 5–10 cp or are scored
   identically in big steps, so in quiet openings variety 10 often finds
-  only one candidate. In the earlier task this meant the start position
-  always produced `d2d4`. With an NNUE net the scores are finer and there
-  are usually more candidates.
+  only one candidate. With an NNUE net the scores are finer and there are
+  usually more candidates.
 * **Equal odds.** A move 9 cp worse is as likely as the best move. There is
   no softmax or score weighting.
 * **Scores are relative to one search depth.** "Within N cp at depth D" is
-  only as reliable as the depth-D search; with pruning, a move just outside
+  only as reliable as the depth-D search; with null-move pruning, LMR and
+  quiescence, a move just outside
   the window at depth D may be fine at depth D + 1 and vice versa.
 * **About one ply less** in timed searches when variety is on.
 * **Reproducibility** with a fixed seed only for fixed depth searches.

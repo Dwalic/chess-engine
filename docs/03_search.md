@@ -2,10 +2,10 @@
 
 This chapter explains how the engine picks a move: the iterative deepening
 loop, the alpha-beta (negamax) search, the transposition table, the
-quiescence search, move ordering, every pruning / reduction / extension, draw
-and mate handling, time management, stopping and node counting.
+quiescence search, move ordering, null-move pruning and late move reductions,
+draw and mate handling, time management, stopping and node counting.
 
-Everything here was read from the code at commit `ecffeb3`:
+Everything here describes the code on branch `chess-engine-v2`:
 
 | File | What it holds |
 |---|---|
@@ -23,9 +23,17 @@ in [04_evaluation.md](04_evaluation.md), UCI commands and options in
 
 > Note: the comment at the top of `basic_search.hpp` still describes "a
 > deliberately simple beginner engine ... plain negamax + alpha-beta to a fixed
-> depth". That was the starting point. The code today is a full iterative
-> deepening PVS search with a transposition table, quiescence and the
-> selective search features below; the file comment was never updated.
+> depth". That was the starting point. The code today is an iterative
+> deepening alpha-beta search with a transposition table, quiescence, killer
+> moves, null-move pruning and simple late move reductions; that file comment
+> was never updated (the `SearchOptions` comment further down the same header
+> is current).
+>
+> Branch `chess-engine-v2` deliberately keeps the search small and easy to
+> explain. Compared with `master` it no longer has PVS (principal variation
+> search), the history heuristic, delta pruning, futility / reverse futility
+> pruning, late move pruning, razoring or the check extension, and their UCI
+> switches are gone.
 
 ---
 
@@ -38,15 +46,15 @@ UCI "go ..."  (uci.cpp, handleGo)
    ▼
 searchIterative(position, limits, onIteration)        (basic_search.cpp)
    │  rootMoves(): legal moves (chess::MoveGenerator), sorted MVV-LVA
-   │  Searcher: one SearchBoard, TT generation bump, killers/history = 0
+   │  Searcher: one SearchBoard, TT generation bump, killers = 0
    │
    │  for depth = 1, 2, ... maxDepth:
-   │      searchRoot(moves, depth)  ── full window, PVS over root moves
+   │      searchRoot(moves, depth)  ── full window for every root move
    │          └─ negamax(depth-1, ...)   recursive alpha-beta
    │                 ├─ TT probe / cutoff
-   │                 ├─ reverse futility, (razoring: off), null move
-   │                 ├─ hash move → captures → killers → quiets (history)
-   │                 │     with futility, late move pruning, LMR, check ext.
+   │                 ├─ null-move pruning
+   │                 ├─ hash move → captures → killers → quiets
+   │                 │     (late quiet moves: LMR)
    │                 └─ at depth 0: quiesce()  captures only (+ evasions)
    │      info line, mate-found early exit, best move moved to the front
    │
@@ -82,8 +90,6 @@ Private constants inside `basic_search.cpp`:
 |---|---|---|
 | `Infinity` | `MateScore + 1` = `100001` | Window bound bigger than any score |
 | `MaxPly` | `128` | Deepest ply (normal + quiescence). At ply ≥ 127 the node just returns its static score |
-| `HistoryLimit` | `1 << 20` = `1048576` | History entry cap; when one entry passes it the whole table is halved |
-| `NoEval` | `-Infinity` = `-100001` | "Static eval not computed" marker (in check, or not needed) |
 | NNUE clamp | `±20000` | NNUE scores are clamped so they stay far from the mate range |
 
 ### 2.2 `SearchResult`
@@ -112,39 +118,37 @@ Private constants inside `basic_search.cpp`:
 
 ### 2.4 `SearchOptions` (the feature switches)
 
-All search features can be switched off one by one (UCI `setoption`) so their
-value can be measured. They are stored in one global (`mutableOptions()`), read
-with `searchOptions()` and written with `setSearchOptions()`. Each `Searcher`
-**copies** the options when it is created, so changing an option during a
-search does not affect the running search.
+`SearchOptions` has only three switches, all on by default. They are stored in
+one global (`mutableOptions()`), read with `searchOptions()` and written with
+`setSearchOptions()`. Each `Searcher` **copies** the options when it is
+created, so changing an option during a search does not affect the running
+search.
 
-| Field | UCI name | Default | Section |
-|---|---|---|---|
-| `killerMoves` | `KillerMoves` | true | §6.3 |
-| `historyHeuristic` | `HistoryHeuristic` | true | §6.4 |
-| `transpositionTable` | `TranspositionTable` | true | §5 |
-| `principalVariationSearch` | `PVS` | true | §4.3 |
-| `quiescence` | `Quiescence` | true | §8 |
-| `deltaPruning` | `DeltaPruning` | true | §8.2 |
-| `repetitionDetection` | `RepetitionDetection` | true | §9.2 |
-| `nullMove` | `NullMove` | true | §7.3 |
-| `lateMoveReductions` | `LMR` | true | §7.7 |
-| `lateMovePruning` | `LateMovePruning` | true | §7.5 |
-| `futilityPruning` | `Futility` | true | §7.4 |
-| `reverseFutility` | `ReverseFutility` | true | §7.1 |
-| `razoring` | `Razoring` | **false** | §7.2 |
-| `checkExtension` | `CheckExtension` | true | §7.6 |
+| Field | UCI name | Default | Section | Also gates |
+|---|---|---|---|---|
+| `transpositionTable` | `TranspositionTable` | true | §5 | killer moves (§6.3) |
+| `quiescence` | `Quiescence` | true | §8 | null-move pruning (§7.1), late move reductions (§7.2) |
+| `repetitionDetection` | `RepetitionDetection` | true | §9.2 | – |
 
 A UCI check option is turned on by the value `true`, `1` or `on`; anything
 else turns it off. Option names are case insensitive.
 
-The header documents an important property: **with every feature switched
-off, the search is the plain fixed-depth alpha-beta and returns exactly the
-same moves, scores and node counts as the original basic search** (the
-`SearchBoard` generates moves in the same order as `chess::MoveGenerator`). The
-selective features (null move, LMR, LMP, futility, reverse futility, razoring,
-check extension) *do* change the result of a fixed-depth search – that is
-their purpose.
+**Gating quirk.** Killer moves, null-move pruning and LMR have no switch of
+their own. They ride on the two existing switches so that "everything off"
+still means plain alpha-beta:
+
+* killer moves are saved and tried only when `transpositionTable` is on;
+* null-move pruning and LMR are only active when `quiescence` is on.
+
+So `setoption name TranspositionTable value false` also turns killers off, and
+`setoption name Quiescence value false` also turns off null move and LMR. There
+is no way to switch, say, LMR off on its own.
+
+With all three switches off the search is plain fixed-depth negamax +
+alpha-beta (header comment). Null move and LMR change the result of a
+fixed-depth search; that is their purpose. The TT and killers only change the
+move order (and the TT can return a stored score), and repetition detection
+only scores repeated positions as draws.
 
 ---
 
@@ -206,6 +210,9 @@ Key facts:
   searches cannot find a shorter mate, so the loop stops.
 * **No aspiration windows.** Every iteration searches the root with the full
   window (−Infinity, +Infinity).
+* **Killers and the TT persist across iterations.** One `Searcher` serves all
+  iterations of a search, so its killer table and the TT entries of the
+  current generation carry over from depth d to depth d+1.
 
 ### 3.2 `searchBestMove(position, depth)` – fixed depth
 
@@ -242,7 +249,7 @@ promotions, then quiet moves in generation order.
 
 ---
 
-## 4. Alpha-beta, negamax and PVS
+## 4. Alpha-beta and negamax
 
 ### 4.1 Negamax
 
@@ -254,38 +261,21 @@ negated when returned (`score = -negamax(...)`), and the window flips
 
 ```text
 alpha = -Infinity, beta = +Infinity
-rootDepth_ = depth; evalStack_[0] = NoEval
 for each move (in order):
     make(move)
-    if first move or PVS off:
-        score = -negamax(depth-1, -beta, -alpha, ply=1)
-    else:
-        score = -negamax(depth-1, -alpha-1, -alpha, 1)        // null-window scout
-        if score > alpha and not aborted:
-            score = -negamax(depth-1, -beta, -alpha, 1)       // re-search full window
+    score = -negamax(depth-1, -beta, -alpha, ply=1)   // always the full window
     unmake(move)
     if aborted: return (result untouched)
     track bestScore / bestMove; alpha = max(alpha, score)
 result = {hasMove: true, bestMove, bestScore, depth}
 ```
 
-The root does **not** probe or store the TT, does not prune, does not reduce
-and does not extend (a root move that gives check is not extended; extensions
-are decided inside `negamax`).
+The root does **not** probe or store the TT, does not try a null move and does
+not reduce. Every root move is searched with the full `(alpha, beta)` window;
+there is no PVS / null-window scout at the root (or anywhere else, apart from
+the LMR and null-move searches described in §7).
 
-### 4.3 Principal Variation Search (PVS)
-
-The first move of a node is searched with the full window. Every later move is
-first searched with a **null window** `(alpha, alpha+1)`, which only answers
-"is this move better than alpha?". Only if it is (and it is below beta) is it
-searched again with the full window. With good move ordering most scouts fail
-low and are cheap. Option `PVS` (default true); with it off every move gets the
-full window.
-
-A node is a **PV node** when `beta - alpha > 1` (full window), otherwise a
-non-PV (null window) node. Most pruning is only allowed in non-PV nodes.
-
-### 4.4 `negamax(depth, alpha, beta, ply, allowNull = true)` – step by step
+### 4.3 `negamax(depth, alpha, beta, ply, allowNull = true)` – step by step
 
 This is the order of operations in the code:
 
@@ -296,70 +286,53 @@ This is the order of operations in the code:
    fifty-move counter is ≥ 100, or `ply >= MaxPly - 1` (127) → return
    `staticScore()` (§9.1).
 5. **Repetition.** If `RepetitionDetection` and the position repeated → return 0.
-6. `pvNode = beta - alpha > 1`, remember `alphaOriginal`.
-7. **TT probe** (§5): take the stored move as hash move; if the stored depth ≥
-   `depth` and the bound allows it → return the stored score.
-8. **Static eval** (only if not in check and at least one of reverse futility,
-   razoring, null move, futility, LMP is enabled): `staticEval = evaluateBoard()`,
-   stored in `evalStack_[ply]`. `improving` = `ply >= 2` and both evals known
-   and `staticEval > evalStack_[ply-2]` (better than after our own previous move).
-9. **Whole-node pruning** (only non-PV, not in check, `|beta| < MateThreshold`):
-   reverse futility → razoring (off) → null move (§7.1–7.3).
-10. **Move loop** in four stages (§6): hash move, noisy moves, killers, quiet
-    moves. Each move goes through `tryMove()` which applies futility pruning,
-    late move pruning, check extension, LMR and PVS (§7.4–7.7).
-11. A beta cutoff returns immediately through `finish(..., BoundLower)`.
-12. If no legal move was searched: `inCheck ? -(MateScore - ply) : 0`
+6. Remember `alphaOriginal`.
+7. **TT probe** (§5, only with `TranspositionTable`): take the stored move as
+   hash move; if the stored depth ≥ `depth` and the bound allows it → return
+   the stored score.
+8. **Null-move pruning** (§7.1, only with `Quiescence`).
+9. **Move loop** in four stages (§6): hash move, noisy moves, killers, quiet
+   moves. Each move goes through `tryMove()`, which applies LMR (§7.2) to late
+   quiet moves.
+10. A beta cutoff returns immediately through `finish(..., BoundLower)`.
+11. If no legal move was searched: `inCheck ? -(MateScore - ply) : 0`
     (mate / stalemate).
-13. Otherwise `finish(best, bestMove, depth, ply, best > alphaOriginal ? BoundExact : BoundUpper)`.
+12. Otherwise `finish(best, bestMove, depth, ply, best > alphaOriginal ? BoundExact : BoundUpper)`.
 
-`finish()` stores the result in the TT (unless the search was aborted) and
-returns `best`. This is **fail-soft**: `best` can lie outside the window.
+`finish()` stores the result in the TT (when the TT is on and the search was
+not aborted) and returns `best`. This is **fail-soft**: `best` can lie outside
+the window.
 
-### 4.5 `tryMove(move, quiet, killer)` – one move inside a node
+### 4.4 `tryMove(move, quiet)` – one move inside a node
 
 ```text
-prunable = quiet and legalMoves > 0 and best > -MateThreshold
-           and (futile or (lateMovePrune and quietMoves >= lateMoveLimit))
 make(move)
-givesCheck = (CheckExtension or LMR or lateMovePrune or futile) and board.inCheck()
-if prunable and not givesCheck:
-    unmake; quietMoves++; return no-cutoff            // skipped, not counted as a node
-if quiet: quietMoves++
-extend   = CheckExtension and givesCheck and ply < 2 * rootDepth_
-newDepth = depth - 1 + (extend ? 1 : 0)
-reduction = LMR formula (§7.7) or 0
-
-if legalMoves == 0:                                   // first legal move
-    score = -negamax(newDepth, -beta, -alpha, ply+1)
-else:
-    fullDepth = true
-    if reduction > 0:
-        score = -negamax(newDepth - reduction, -alpha-1, -alpha, ply+1)
-        fullDepth = score > alpha and not aborted
-    if fullDepth and PVS off:  score = -negamax(newDepth, -beta, -alpha, ply+1)
-    elif fullDepth:
-        score = -negamax(newDepth, -alpha-1, -alpha, ply+1)
-        if alpha < score < beta and not aborted:
-            score = -negamax(newDepth, -beta, -alpha, ply+1)
+reduce = Quiescence on and quiet and depth >= 3 and legalMoves >= 4
+         and not inCheck (before the move) and not board.inCheck() (move gives no check)
+if reduce:
+    score = -negamax(depth - 2, -alpha-1, -alpha, ply+1)     // reduced, null window
+if not reduce or (score > alpha and not aborted):
+    score = -negamax(depth - 1, -beta, -alpha, ply+1)        // normal: full depth, full window
 unmake; legalMoves++
 if aborted: return cutoff (to unwind fast)
 update best / bestMove / alpha
 if alpha >= beta:
-    if quiet: rememberQuietCutoff(move, depth, ply)   // killers + history
+    if quiet and TranspositionTable on: update killers[ply]  // §6.3
     return cutoff
 ```
 
 Notes:
 
-* "quiet" means: no capture, no promotion (castling counts as quiet) – see
-  `SearchBoard::isQuiet`. Captures and promotions are never pruned or reduced.
-* The first legal move of a node is never pruned (`legalMoves > 0` is
-  required), and nothing is pruned while every move so far loses to a mate
-  (`best > -MateThreshold`).
-* Moves that give check are never pruned by futility / LMP and never reduced.
-* To know whether a move gives check the move is made first; a pruned move is
-  then immediately unmade. Such a move does **not** increase the node counter.
+* "quiet" means: no capture, no promotion, no en passant (castling counts as
+  quiet) – see `SearchBoard::isQuiet`. Captures and promotions are never
+  reduced and never become killers. The noisy stage calls `tryMove(move, false)`,
+  the killer and quiet stages `tryMove(move, true)`, and the hash move uses
+  `isQuiet(hashMove)`.
+* Nothing is ever pruned inside the move loop: every legal move is searched,
+  only possibly at reduced depth first.
+* `legalMoves` counts every legal move already searched in this node (hash
+  move, captures, killers and quiets alike), so the first move that can be
+  reduced is the 5th legal move.
 
 ---
 
@@ -420,7 +393,7 @@ one search (that is where it pays off) and with the variety pass.
 
 ### 5.5 Probe and store rules
 
-Probe (in `negamax`, after the repetition check, also in PV nodes):
+Probe (in every `negamax` node, after the repetition check, before the null move):
 
 ```text
 entry = slot for key; valid if entry.key == key and generation matches
@@ -442,7 +415,7 @@ Store (`finish()`, never when the search was aborted):
   exact.
 
 The quiescence search neither probes nor stores the TT. The root position is
-not stored.
+not stored. A null-move cutoff (§7.1) returns without storing anything.
 
 ### 5.6 Mate scores in the TT
 
@@ -459,14 +432,15 @@ reached at another ply:
 ## 6. Move ordering
 
 Good ordering makes alpha-beta cut early. Inside `negamax` the moves come in
-four stages. Moves are generated pseudo-legal by `SearchBoard` and tested with
+four stages: hash move, noisy moves (MVV-LVA), killers, remaining quiet moves. Moves are generated pseudo-legal by `SearchBoard` and tested with
 `isLegal()` (pin / check test without making the move) just before they are
 searched.
 
 ### 6.1 Stage 0 – hash move
 
-The TT move, if it passes `isPseudoLegal()` and `isLegal()` (a hash collision
-could give a nonsense move). It is skipped in later stages.
+The TT move (only with `TranspositionTable` on), if it passes
+`isPseudoLegal()` and `isLegal()` (a hash collision could give a nonsense
+move). It is skipped in later stages.
 
 ### 6.2 Stage 1 – noisy moves (captures, en passant, promotions)
 
@@ -483,170 +457,121 @@ Examples: PxQ = 8999, QxQ = 8995, NxR = 4998, PxP = 999, quiet queen
 promotion = 900. Ties keep generation order. There is no SEE: losing captures
 like QxP (defended) are still tried early (key 995).
 
-### 6.3 Stage 2 – killer moves
+### 6.3 Stage 2 – killer moves (only with `TranspositionTable` on)
 
 Two killers per ply (`killers_[MaxPly][2]`). A killer is a quiet move that
-caused a beta cutoff at the same ply elsewhere in the tree. It is tried only if
-it is still quiet, pseudo-legal and legal here, and is not the hash move.
+caused a beta cutoff at the same ply elsewhere in the tree (typically in a
+sibling node): such a "refutation" often works again in a similar position.
+Killers are tried right after the captures and before the other quiet moves.
 
-Update on a quiet cutoff (`rememberQuietCutoff`): if the move is not already
-`killers[ply][0]`, then `killers[1] = killers[0]; killers[0] = move`.
+A stored killer is tried only if it is a real move (`from != NoSquare`), is not
+the hash move, and is still quiet, pseudo-legal and legal in this position.
+Killers that were tried are remembered so stage 3 skips them.
 
-### 6.4 Stage 3 – remaining quiet moves by history
+Update on a quiet cutoff (in `tryMove`): if the move is not already
+`killers[ply][0]`, then `killers[ply][1] = killers[ply][0]; killers[ply][0] = move`.
+Captures and promotions never become killers.
 
-`generateQuiet()`; with `HistoryHeuristic` on, each move gets the key
-`history_[side][from][to]` and is sorted (descending, stable); otherwise
-generation order. The hash move and the killers are skipped.
+**Gating:** killers are saved and tried only when `transpositionTable` is on
+(§2.4). With the TT off the killer stage is skipped and nothing is stored.
 
-History update on a quiet cutoff: `history[side][from][to] += depth * depth`
-(depth = remaining depth of the node). If that entry exceeds `HistoryLimit`
-(2^20) the **whole** table is halved, which keeps values bounded and makes
-recent cutoffs count more.
+### 6.4 Stage 3 – remaining quiet moves
 
-Killers and history live inside the `Searcher`, so they start at zero at the
-beginning of every search and are kept across the iterations of that search.
+`generateQuiet()`, searched in generation order (`chess::MoveGenerator`
+order). The hash move and the killers already tried are skipped. There is no
+history heuristic: quiet moves are not sorted.
+
+The killer table lives inside the `Searcher`, so it starts at zero at the
+beginning of every search and is kept across the iterations of that search.
 
 ---
 
-## 7. Selective search: pruning, reductions, extensions
+## 7. Selective search: null move and LMR
 
-None of these is used at the root. The whole-node prunings (7.1–7.3) need a
-non-PV node, not in check, a static eval, and a beta that is not a mate score.
+The search has exactly two selective techniques. Both are only active when
+`Quiescence` is on (§2.4), and neither is used at the root. Nothing is pruned
+move by move and nothing is extended.
 
-### 7.1 Reverse futility pruning (static null move) – `ReverseFutility`, on
+### 7.1 Null-move pruning (with `Quiescence`)
 
-```text
-if depth <= 7 and staticEval - margin * depth >= beta:  return staticEval
-margin = 70 if improving else 90
-```
+Idea: give the opponent a free move ("pass"). If our position is *still* so
+good that a reduced search beats beta, a real move would very likely beat beta
+too, so the node is cut without searching any moves.
 
-| depth | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|---|---|
-| margin (not improving) | 90 | 180 | 270 | 360 | 450 | 540 | 630 |
-| margin (improving) | 70 | 140 | 210 | 280 | 350 | 420 | 490 |
+Conditions (all must hold, checked in this order in the code):
 
-Idea: we are so far above beta that even losing `margin` per remaining ply
-would still be a cutoff.
-
-### 7.2 Razoring – `Razoring`, **off by default**
-
-```text
-if Quiescence on and depth <= 3 and staticEval + 250 * depth < alpha:
-    score = quiesce(alpha, alpha+1, ply)
-    if score <= alpha: return score
-```
-
-Off because the quiescence search has no quiet checks and delta pruning skips
-checking captures, so razoring missed mates (the header names WAC.001, a mate
-in 2, missed at depth 7). It is kept only as a test option. Do not turn it on.
-
-### 7.3 Null move pruning – `NullMove`, on
-
-Conditions: `allowNull` (the parent was not a null move), `depth >= 3`,
-`staticEval >= beta`, and the side to move has a knight, bishop, rook or queen
-(`hasNonPawnMaterial()` – a zugzwang guard for pawn endings).
+* `Quiescence` on;
+* `allowNull` – the parent node was not itself a null move (no two passes in a
+  row);
+* the side to move is **not in check** (passing in check is illegal);
+* `depth >= 3`;
+* `beta < MateThreshold` – beta is not a mate score;
+* the side to move has a knight, bishop, rook or queen
+  (`hasNonPawnMaterial()`) – a zugzwang guard: with only pawns (and king),
+  passing can really be better than every legal move;
+* the static eval `evaluateBoard()` is ≥ beta (evaluated last, so only when
+  everything else holds).
 
 ```text
-R = 3 + depth / 4 + min((staticEval - beta) / 200, 3)
+R = 2 + depth / 4
 makeNull()                                   // pass the turn
 score = -negamax(depth - 1 - R, -beta, -beta + 1, ply + 1, allowNull = false)
 unmakeNull()
+if aborted: return 0
 if score >= beta:
-    if score >= MateThreshold: score = beta  // do not trust a mate found after a pass
-    if depth < 10: return score
-    verified = negamax(depth - R, beta - 1, beta, ply, allowNull = false)   // verification
-    if verified >= beta: return score
+    return score >= MateThreshold ? beta : score   // do not trust a mate found after a pass
 // otherwise continue with the normal move loop
 ```
 
-| depth | 3 | 4–7 | 8–11 | 12–15 | 16+ |
-|---|---|---|---|---|---|
-| base R (`3 + depth/4`) | 3 | 4 | 5 | 6 | 7… |
+| depth | 3 | 4–7 | 8–11 | 12–15 |
+|---|---|---|---|---|
+| R (`2 + depth/4`) | 2 | 3 | 4 | 5 |
+| null-search depth (`depth - 1 - R`) | 0 | 0 … 3 | 3 … 6 | 6 … 9 |
 
-Plus 0 / 1 / 2 / 3 when `staticEval - beta` is 0–199 / 200–399 / 400–599 /
-600+. At depth 3 the null search depth is −1 or less, so it drops straight
-into quiescence.
+At depth 3 and 4 the null search depth is 0, so it drops straight into
+quiescence. There is no verification search. The null-move check is also done
+in full-window nodes (this branch has no PV / non-PV distinction).
 
 `makeNull()` pushes the key into the history, removes the en passant square,
 flips the side to move and **resets the fifty-move counter to 0**, so
 repetition detection does not look back across the null move. The NNUE
-accumulator is untouched (the pieces did not change).
+accumulator is untouched (the pieces did not change). `unmakeNull()` restores
+all of it.
 
-### 7.4 Futility pruning – `Futility`, on
+### 7.2 Late move reductions (LMR, with `Quiescence`)
 
-Decided once per node:
+Idea: with decent move ordering, a quiet move that comes late in the list is
+unlikely to be best, so it is first searched one ply shallower with a null
+window; only if it surprises is it searched properly.
 
-```text
-futile = non-PV and staticEval known and depth <= 6
-         and staticEval + 100 + 100 * depth <= alpha
-```
+A move is reduced when all of these hold:
 
-When `futile`, every quiet move that does not give check is skipped (except the
-first legal move, and not while `best <= -MateThreshold`).
-
-| depth | 1 | 2 | 3 | 4 | 5 | 6 |
-|---|---|---|---|---|---|---|
-| margin `100 + 100*depth` | 200 | 300 | 400 | 500 | 600 | 700 |
-
-### 7.5 Late move pruning – `LateMovePruning`, on
-
-```text
-lateMovePrune = non-PV and not in check and depth <= 7
-lateMoveLimit = improving ? 3 + depth*depth : (3 + depth*depth) / 2
-skip a quiet non-checking move once quietMoves >= lateMoveLimit
-```
-
-`quietMoves` counts the quiet moves already seen in this node (searched or
-pruned, including a quiet hash move and killers).
-
-| depth | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|---|---|
-| limit improving | 4 | 7 | 12 | 19 | 28 | 39 | 52 |
-| limit not improving | 2 | 3 | 6 | 9 | 14 | 19 | 26 |
-
-### 7.6 Check extension – `CheckExtension`, on
-
-A move that gives check is searched one ply deeper (`newDepth = depth`
-instead of `depth - 1`), as long as `ply < 2 * rootDepth_`. The cap stops
-endless check sequences from exploding the tree. Root moves are not extended.
-
-### 7.7 Late move reductions (LMR) – `LMR`, on
-
-A reduction is applied when all of these hold: the move is quiet, `depth >= 3`,
-at least 2 legal moves already searched in a non-PV node (3 in a PV node), the
-side to move is not in check, and the move does not give check.
+* `Quiescence` on;
+* the move is quiet (killers included; the hash move never qualifies because
+  it is always the first move);
+* `depth >= 3`;
+* at least 4 legal moves were already searched in this node (`legalMoves >= 4`,
+  so the 5th legal move onwards);
+* the side to move is not in check, and the move does not give check.
 
 ```text
-r = LmrTable[min(depth,63)][min(legalMoves+1,63)]   // move number counted from 1
-r = int(0.75 + ln(depth) * ln(moveNumber) / 2.25)   // table built once
-if pvNode:   r -= 1
-if killer:   r -= 1
-if HistoryHeuristic and history[side][from][to] > HistoryLimit / 8 (= 131072):  r -= 1
-r = clamp(r, 0, newDepth - 1)
+score = -negamax(depth - 2, -alpha-1, -alpha, ply+1)     // 1 ply less, null window
+if score > alpha (and not aborted):
+    score = -negamax(depth - 1, -beta, -alpha, ply+1)    // re-search: full depth, full window
 ```
 
-Some table values (rows = depth, columns = move number):
+The reduction is always exactly one ply (no log formula, no table). The
+re-search uses the full window directly (no intermediate null-window search at
+full depth).
 
-| d \ m | 3 | 4 | 5 | 6 | 8 | 10 | 15 | 20 | 30 | 40 | 63 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 3 | 1 | 1 | 1 | 1 | 1 | 1 | 2 | 2 | 2 | 2 | 2 |
-| 6 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 3 | 3 | 3 | 4 |
-| 10 | 1 | 2 | 2 | 2 | 2 | 3 | 3 | 3 | 4 | 4 | 4 |
-| 20 | 2 | 2 | 2 | 3 | 3 | 3 | 4 | 4 | 5 | 5 | 6 |
+### 7.3 What is not implemented
 
-The reduced move is searched with a null window at `newDepth - r`. If it beats
-alpha it is re-searched at full depth (null window, then full window if it
-lands inside the window), see §4.5.
-
-(The `SearchOptions` comment says killers are excluded from LMR; in the code a
-killer *is* reduced, just one ply less.)
-
-### 7.8 What is not implemented
-
-No aspiration windows, no internal iterative deepening, no SEE (static
-exchange evaluation), no singular / recapture / passed-pawn extensions, no
-countermove or continuation history, no ProbCut, no multi-threading, no
-MultiPV, no TT in quiescence, no quiet checks in quiescence.
+No PVS (removed on this branch), no aspiration windows, no internal iterative
+deepening, no history heuristic, no futility / reverse futility pruning, no
+late move pruning, no razoring, no delta pruning, no extensions (check or
+other), no SEE (static exchange evaluation), no countermove or continuation
+history, no ProbCut, no multi-threading, no MultiPV, no TT in quiescence, no
+quiet checks in quiescence.
 
 ---
 
@@ -671,7 +596,6 @@ if not inCheck:
     alpha = max(alpha, best)
 stages: 0 = noisy moves sorted by key; 1 = quiet moves (only when in check)
 for each move:
-    if not inCheck and DeltaPruning and not worthSearching(move, best, alpha): skip
     if not legal: skip
     make; score = -quiesce(-beta, -alpha, ply+1); unmake
     best = max(best, score); alpha = max(alpha, score)
@@ -684,30 +608,9 @@ return best
   and keep the static eval.
 * **In check** there is no stand pat and *all* legal moves (evasions) are
   searched, so mates at the horizon are found.
-* No TT, no killers, no history, no SEE, no quiet checks.
-
-### 8.2 Delta pruning – `DeltaPruning`, on (only when not in check)
-
-`worthSearching(move, standPat, alpha)` (here `standPat` is the current `best`,
-which starts as the stand-pat score):
-
-```text
-gain = 180                                    // 20% of a queen: square weights range 90%..110%
-if promotion:
-    if not a queen promotion: return false    // under-promotions are skipped
-    gain += 900*110/100 - 100*90/100          // = 990 - 90 = 900
-gain += PieceValue[victim] * 110 / 100        // victim: pawn for en passant, none (0) for a quiet promotion
-return standPat + gain > alpha
-```
-
-| Capture of | Pawn | Knight | Bishop | Rook | Queen |
-|---|---|---|---|---|---|
-| `gain` | 290 | 532 | 543 | 730 | 1170 |
-
-A quiet queen promotion has gain 1080. If even this optimistic gain cannot lift
-the score above alpha, the capture is skipped. The margin is exact for the psq
-eval (largest possible eval change) but it ignores checks, which is one reason
-razoring is unsafe. With NNUE the margin is only a heuristic.
+* Every noisy move is searched, including under-promotions; there is no delta
+  pruning and no SEE.
+* No TT, no killers, no null move, no reductions, no quiet checks.
 
 ---
 
@@ -794,9 +697,8 @@ stores are skipped, `searchRoot` leaves the result untouched, and
 ## 11. Node counting and `info` output
 
 * `++nodes` at every `negamax` node (except a depth-0 call with quiescence on,
-  which is counted by `quiesce`) and every `quiesce` node. Null move searches
-  and verification searches count too.
-* Moves pruned by futility / LMP (made only to test for check) are not counted.
+  which is counted by `quiesce`) and every `quiesce` node. Null-move searches
+  count too, and an LMR move that is re-searched is counted in both searches.
 * The root counts as 1: `result.nodes = 1 + context.nodes`.
 * The count is cumulative over all iterations of one search (and includes the
   variety pass in the final result).
@@ -900,11 +802,13 @@ else:                    return board.psqForSideToMove()
   or subtracts `Psq.value[code][sq]`), equal to `evaluateForSideToMove()` but
   without scanning 64 squares.
 * With NNUE, `make()` only records the changed feature rows; the accumulator is
-  updated lazily the first time a node needs its evaluation (and a king-bucket
-  change rebuilds that perspective from a "finny" cache table).
+  updated lazily the first time a node needs its evaluation. A king move that
+  changes its own side's king key (king bucket, or crossing the d/e mirror
+  line) rebuilds that perspective with a full `refreshPerspective` (feature
+  bias plus one row per piece).
 * Static eval is called in: quiescence (stand pat), `staticScore` (leaves),
-  and in `negamax` for the pruning decisions (only when not in check and a
-  pruning feature that needs it is enabled).
+  and in `negamax` for the null-move condition (only when all other null-move
+  conditions hold).
 
 Full details of both evaluations: [04_evaluation.md](04_evaluation.md).
 
@@ -943,17 +847,10 @@ Full details of both evaluations: [04_evaluation.md](04_evaluation.md).
 | Hash default / range | 16 MB / 1–4096 MB | `DefaultHashMb`, `resize` |
 | TT entry size | 16 bytes, 1 per slot, power-of-two count | `TTEntry` |
 | TT generation bits | 6 (0–63) | `newSearch` |
-| Aspiration windows | none | – |
-| Reverse futility | depth ≤ 7, margin 90·d (70·d improving) | `negamax` |
-| Razoring | off; depth ≤ 3, margin 250·d | `negamax` |
-| Null move | depth ≥ 3, R = 3 + d/4 + min((eval−beta)/200, 3), verify at depth ≥ 10 | `negamax` |
-| Futility | depth ≤ 6, margin 100 + 100·d | `negamax` |
-| Late move pruning | depth ≤ 7, limit 3 + d² (halved if not improving) | `negamax` |
-| Check extension | +1 ply while ply < 2 × root depth | `tryMove` |
-| LMR | depth ≥ 3, after 2 (non-PV) / 3 (PV) moves, r = int(0.75 + ln d · ln m / 2.25), −1 PV, −1 killer, −1 good history (> 131072) | `tryMove` |
-| Killers | 2 per ply | `killers_` |
-| History | += depth², halve all at > 2^20 | `rememberQuietCutoff` |
-| Delta pruning | base 180 + victim·110 %, + 900 for queen promotion, under-promotions skipped | `worthSearching` |
+| Aspiration windows / PVS | none (full window; null windows only in the null-move and LMR searches and the variety pass) | – |
+| Null move | `Quiescence` on, depth ≥ 3, not in check, not twice in a row, beta < 99000, non-pawn piece, eval ≥ beta; R = 2 + d/4; mate after a pass → beta | `negamax` |
+| LMR | `Quiescence` on, quiet, depth ≥ 3, ≥ 4 legal moves already searched, no check either side; null window at depth − 2, re-search at depth − 1 full window if > alpha | `tryMove` |
+| Killers | `TranspositionTable` on, 2 per ply, saved on a quiet cutoff, tried after captures | `killers_` |
 | NNUE clamp | ±20000 cp | `evaluateBoard` |
 | Time: moves to go | min(movestogo, 30), default 30 | `computeTimeBudget` |
 | Time: increment share | 3/4 | `computeTimeBudget` |
@@ -971,8 +868,8 @@ Full details of both evaluations: [04_evaluation.md](04_evaluation.md).
    1000 ms. `maxDepth` stays 64. `limits.history` = positions since the last
    capture / pawn move. The search starts on a worker thread.
 2. `searchIterative` generates the 20 legal moves, sorts them (all quiet → keep
-   generation order), creates a `Searcher` (TT generation +1, killers and
-   history zero, NNUE accumulator built if a net is loaded).
+   generation order), creates a `Searcher` (TT generation +1, killers zero,
+   NNUE accumulator built if a net is loaded).
 3. Depth 1 runs (no deadline). `info depth 1 ...` is printed.
 4. Before each later depth the clock is checked against the soft deadline
    (1000 ms). Each iteration searches the previous best move first and fills

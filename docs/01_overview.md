@@ -5,29 +5,30 @@ how the pieces fit together, and where everything lives in the repository.
 The other chapters go into each part in detail (see
 [README_DOCS.md](README_DOCS.md) for the index).
 
-Everything here describes the code at commit `ecffeb3` on `master`
-("wire classifier book variety and eval display into uci app and build").
+Everything here describes the code on branch `chess-engine-v2`.
 
 ---
 
 ## 1. What the project is
 
-A chess program written from scratch in **C++20** for **Windows**. It has
-three main products:
+A chess program written from scratch in **C++20**, mainly for **Windows**
+(with a separate macOS build, see the last row). It has these products:
 
 | Product | Built as | What it is |
 |---|---|---|
 | Desktop app | `chess_engine.exe` (CMake target `chess_engine`, a `WIN32` GUI exe) | A native Win32 + GDI+ chess board. You can play a friend, or play against the engine. It also has move navigation, a move classifier (labels like *best*, *blunder*, *brilliant*), an opening book strip and a "variety" option for the engine. See [06_gui_app.md](06_gui_app.md). |
-| UCI engine | `basic_search.exe` (target `basic_search`) | A console chess engine that speaks the **UCI** protocol, so it runs in cutechess, Arena, lichess-bot and other GUIs. Negamax alpha-beta search with many standard improvements. See [03_search.md](03_search.md) and [05_uci_and_options.md](05_uci_and_options.md). |
+| UCI engine | `basic_search.exe` (target `basic_search`) | A console chess engine that speaks the **UCI** protocol, so it runs in cutechess, Arena, lichess-bot and other GUIs. Negamax alpha-beta search with iterative deepening, a transposition table, quiescence search, null-move pruning, killer moves and simple late move reductions. See [03_search.md](03_search.md) and [05_uci_and_options.md](05_uci_and_options.md). |
 | NNUE evaluation | `nnue/` library + `nets/*.nnue` files | An optional neural-network evaluation that replaces the hand-written evaluation when a net is loaded with `setoption name EvalFile value <path>`. Two nets are in the repo. See [04_evaluation.md](04_evaluation.md). |
+| macOS build + browser GUI | `mac/` (`mac/CMakeLists.txt`, `mac/app.py`, `mac/index.html`, `mac/launch.sh`, `mac/stop.sh`) | A native macOS build of `basic_search` (libraries `chess_engine_core`, `chess_nnue`, `chess_search` only, no Win32 app, no tests) and a small Python web app on `http://127.0.0.1:8777/` that plays through that engine over UCI. See §2.4 and [06_gui_app.md](06_gui_app.md) §13. |
 
 Around these there are:
 
 - **Tests** (11 CTest entries built from 10 test programs) – see
   [10_testing_and_build.md](10_testing_and_build.md).
-- **Tools**: Python + C++ scripts that turn the Lichess evaluation database
-  into training data, train the NNUE nets with PyTorch, export them to the
-  `.nnue` format, check quantisation, and generate the opening book – see
+- **Tools**: a C++ converter that turns the Lichess evaluation database
+  into training data, Python scripts that train the king-bucket NNUE net
+  with PyTorch and export it to the `.nnue` format, and the opening book
+  generator – see
   [11_tools_and_nnue_training.md](11_tools_and_nnue_training.md) and
   [08_opening_book.md](08_opening_book.md).
 
@@ -56,8 +57,8 @@ this for you).
 |   (static library)  |     |   (static lib)   |          |
 |   search/           |     |   nnue/          |          |
 |   basic_search.cpp  |     |   loader, accum- |          |
-|   move_classifier   |     |   ulators, AVX2  |          |
-|   opening_book      |     |   kernels        |          |
+|   move_classifier   |     |   ulators,       |          |
+|   opening_book      |     |   scalar loops   |          |
 |   uci.cpp           |     +------------------+          |
 +----+-----------+----+                                   |
      |           |                                        |
@@ -90,8 +91,9 @@ Key points:
   mailbox plus bitboards that generates moves in exactly the same order as
   the core move generator.
 - **`chess_nnue`** (`nnue/`) loads `.nnue` files and computes the network
-  output. It is compiled with `-O2` even in Debug builds and selects its
-  AVX2 kernels at run time when the CPU supports AVX2.
+  output. Its loops are plain scalar C++ that the compiler auto-vectorises
+  in optimised builds (Release adds `-mavx2` by default). It is compiled
+  with `-O2` even in Debug builds.
 - **`chess_engine.exe`** links `chess_engine_core` and `chess_search`. It
   plays against the engine by **starting `basic_search.exe` as a child
   process** (from the same folder as the app exe) and talking UCI to it
@@ -100,6 +102,11 @@ Key points:
   search library directly.
 - `chess_engine` has `add_dependencies(chess_engine basic_search)`, so
   building the app always builds the engine exe next to it.
+- **`mac/CMakeLists.txt`** is a separate, smaller build for macOS. It
+  compiles the same sources of `chess_engine_core`, `chess_nnue` and
+  `chess_search` (pointing back to the repo root) and links only the
+  `basic_search` program. It defaults to Release, adds no `-mavx2`, and
+  builds neither the Win32 app, the tests nor `convert_lichess`.
 
 ### 2.2 What happens when the engine thinks (one move, end to end)
 
@@ -112,9 +119,10 @@ GUI / cutechess / app                basic_search.exe
                                        worker thread: searchIterative()
                                          SearchBoard (make/unmake)
                                          iterative deepening 1,2,3,...
-                                           negamax alpha-beta + PVS
-                                           TT, move ordering, pruning
-                                           quiescence on captures
+                                           negamax alpha-beta (full window at the root)
+                                           TT, staged move ordering, killers
+                                           null-move pruning, simple LMR
+                                           quiescence on captures/promotions
                                            evaluate(): psq  or  NNUE (if EvalFile)
                                          [optional] move variety root pass
                                 <--  "info depth .. score cp .. nodes .. pv .."
@@ -134,6 +142,34 @@ mouse drag/click  -> legal move check (chess::Game)  -> move made, animated
                        depth / nodes / eval shown in the side panel
 ```
 
+### 2.4 The macOS browser GUI (`mac/`)
+
+```text
+browser (mac/index.html)  --HTTP JSON-->  mac/app.py (127.0.0.1:8777, python-chess board)
+  polls GET /api/state every 250 ms           |  rules, legal moves, SAN, game end: python-chess
+  POST /api/move /new /undo /settings         |
+                                              +--> engine process  mac/build/basic_search (UCI)
+                                              |      "position startpos moves ..." + "go movetime N"
+                                              +--> classifier process  mac/build/basic_search (UCI)
+                                                     MoveClassifiers true, reads "info string classify ..."
+```
+
+`app.py` replaces the Win32 app on macOS. It keeps the game in a
+`python-chess` board (not `chess::Game`) and talks to two separate
+`basic_search` processes over UCI: one plays, the other (started the first
+time a move is played with Classify on) only classifies moves. Running it:
+
+```sh
+cmake -S mac -B mac/build && cmake --build mac/build
+python3 -m venv mac/venv && mac/venv/bin/pip install chess
+mac/venv/bin/python mac/app.py            # opens http://127.0.0.1:8777/
+```
+
+`mac/launch.sh` starts `app.py --no-browser` in the background if nothing
+answers on port 8777 yet and then opens the page; `mac/stop.sh` kills the
+server and the engine processes. Details are in
+[06_gui_app.md](06_gui_app.md) §13.
+
 ---
 
 ## 3. Folder layout
@@ -144,25 +180,26 @@ so you know what they are.
 | Path | Tracked | Contents |
 |---|---|---|
 | `CMakeLists.txt` | yes | The whole build: 3 libraries, 2 programs, 10 test programs, 1 tool (`convert_lichess`), 11 CTest entries. |
-| `README.md` | yes | Short user README (build, run, options). Partly older than this documentation – see the note below. |
+| `README.md` | yes | Short user README (build, run, options, macOS). Updated for `chess-engine-v2`; this documentation has the details. |
 | `pyproject.toml` | yes | Python project info for the tools: Python ≥ 3.12, deps `python-chess`, `tqdm`, `numpy`. (PyTorch is used by the training scripts but is not listed here.) |
 | `engine/include/chess/` | yes | `types.hpp`, `move.hpp`, `position.hpp`, `move_generator.hpp`, `notation.hpp`, `game.hpp` |
 | `engine/src/` | yes | `position.cpp`, `fen.cpp`, `move_generator.cpp`, `notation.cpp`, `game.cpp` |
 | `search/include/search/` | yes | `basic_search.hpp`, `search_board.hpp`, `uci.hpp`, `move_classifier.hpp`, `opening_book.hpp` |
 | `search/src/` | yes | `basic_search.cpp` (eval + search), `basic_search_main.cpp` (exe entry point), `uci.cpp`, `move_classifier.cpp`, `opening_book.cpp`, `opening_book_data.inc` (generated opening data) |
-| `nnue/include/nnue/nnue.hpp`, `nnue/src/nnue.cpp` | yes | NNUE network format, loader, accumulators, kernels |
+| `nnue/include/nnue/nnue.hpp`, `nnue/src/nnue.cpp` | yes | NNUE network format, loader, accumulators, scalar inference loops |
 | `nets/nn512_v1.nnue` | yes | Option 1 net, 768 → 512×2 → 1, 789,540 bytes |
 | `nets/nn_hka512_v1.nnue` | yes | Option 2 king-bucket net, 768×8 → 512×2 → 1, 6,294,564 bytes (≈ 6.3 MB) |
 | `engine_ui/` | yes | Desktop app: `main.cpp`, `chess_app.cpp/.hpp`, `engine_process.cpp/.hpp`, `move_navigator.hpp`, `think_time.hpp`, `search_info.hpp`, `move_variety.hpp`, `gdiplus_include.hpp`, `resources.rc`, `resource.h` |
 | `engine_ui/assets/pieces/` | yes | 12 piece PNGs (cburnett set, CC BY-SA 3.0, see `LICENSE.txt`), embedded into the exe as resources |
 | `tests/` | yes | 10 test programs: `perft.cpp`, `game_tests.cpp`, `notation_tests.cpp`, `search_tests.cpp`, `engine_play_tests.cpp`, `navigation_tests.cpp`, `move_classifier_tests.cpp`, `nnue_tests.cpp`, `opening_book_tests.cpp`, `move_variety_tests.cpp` |
-| `tools/nnue/` | yes | NNUE pipeline: `convert_lichess.cpp`, `subsample.py`, `make_openings.py`, `train.py`, `train_hka.py`, `export.py`, `export_hka.py`, `check_quant.py`, `check_quant_hka.py`, `bench_nps.sh`, `test_positions.txt`, `test_positions_hka.txt` |
+| `tools/nnue/` | yes | NNUE pipeline: `convert_lichess.cpp`, `train_hka.py`, `export_hka.py`, `bench_nps.sh`, `test_positions.txt`, `test_positions_hka.txt`. Only the king-bucket net can be retrained; the scripts that made `nn512_v1.nnue` are no longer in the repo (the net itself still loads). |
 | `tools/openings/gen_openings.py` | yes | Generates `search/src/opening_book_data.inc` from the TSV files |
 | `data/openings/raw/` | yes | `a.tsv` … `e.tsv` from lichess-org/chess-openings (CC0) |
 | `data/raw/`, `data/processed/`, `data/samples/` | only `.gitkeep` | Training data (Lichess eval DB and converted binaries). Ignored by git. |
-| `perf_old/bench.py` | yes | Old benchmark helper script |
 | `docs/` | yes | `NNUE_ENGINE_PLAN.md` (original plan) and this documentation |
-| `matches/` | 4 old PGNs only | `basic_vs_sf1320*.pgn`, `basic_opt_vs_sf1320.pgn`, `basic_final_vs_sf1320.pgn` are tracked; all newer match folders (`sf_5s/`, `sf_gauntlet/`, `sf_hka_*`, `hka_vs_opt1/` …) are untracked on purpose |
+| `mac/` | yes | macOS build and browser GUI: `CMakeLists.txt` (builds `basic_search` only), `app.py` (Python web server on 127.0.0.1:8777, needs `python-chess`), `index.html` (the page), `launch.sh` / `stop.sh` (zsh helpers), `.gitignore` (`build/`, `venv/`, `__pycache__/`) |
+| `presentation/`, `Course Project Guidelines.pdf` | yes | Course report (`.docx`), slides (`.pptx`) and the assignment guidelines |
+| `matches/` | partly | Tracked: the 4 old `basic_*_vs_sf1320*.pgn` files, `hka_vs_v1_2026-12-15/` (HKA net vs v1 net) and `sf_ladder_2026-12-15/` (psq, v1 and HKA against Stockfish at several Elo settings, with the runner scripts and status files). Other local match folders are untracked |
 | `experiments/results/` | only `.gitkeep` | Placeholder |
 | `.vscode/extensions.json` | yes | Editor recommendation |
 | `build/`, `cmake-build-*/` | no (gitignored) | Build folders |
@@ -191,29 +228,38 @@ so you know what they are.
 | `381ce49` | 2026-11-22 | Opening book labels and last opening name |
 | `418c2ec` | 2026-11-22 | Move variety option for the engine |
 | `ecffeb3` | 2026-11-22 | Wiring of classifier, book, variety and eval display into UCI, app and build |
+| `5909e58` | 2026-11-22 | Full project documentation (`docs/`) |
+| `c8cb8e9` … `9cf423c` | 2026-12-14 – 2026-12-15 | Course report and presentation, Stockfish ladder and HKA-vs-v1 match PGNs in `matches/` (last commit on `master`) |
+| `671b4dc` | 2026-12-16 | `chess-engine-v2`: simplified search (only 3 switches), scalar NNUE without AVX2 kernels, fewer training scripts, app default net = `nn_hka512_v1` |
+| `f675e02` | 2026-12-16 | Null-move pruning, killer moves and simple LMR |
+| `f2c65a5` | 2026-12-16 | Lint fixes in `train_hka.py` |
+| `71cac55` | 2026-12-16 | `mac/`: native macOS build and browser GUI |
 
 ---
 
-## 5. Things the README does not (yet) say
+## 5. Outdated comments in the code
 
-`README.md` was last fully updated in `61a11aa`, before several features
-were added. Where the README and this documentation disagree, **this
-documentation follows the code**. In particular:
+`README.md` was brought up to date for `chess-engine-v2` (search features,
+the three switches, all UCI options, both nets, all 11 CTest entries and
+the macOS build). Some comments in the code are older than the code they
+sit next to. Where they disagree, **this documentation follows the code**:
 
-- The README's test table lists 7 CTest entries. There are now **11**
-  (`chess_move_classifier`, `chess_nnue_hka`, `chess_opening_book` and
-  `chess_move_variety` were added). See [10_testing_and_build.md](10_testing_and_build.md).
-- The README does not mention the `MoveClassifiers`, `MoveVarietyCp` and
-  `MoveVarietySeed` UCI options, or the *Classify* and *Variety* buttons and
-  the opening strip in the app.
-- The README mentions only `nn512_v1.nnue`. The king-bucket net
-  `nn_hka512_v1.nnue` is also in `nets/` and is loaded the same way with
-  `EvalFile`. The app's *Opponent: NNUE* setting still loads
-  **`nets/nn512_v1.nnue`** (see `defaultNnuePath()` in
-  `engine_ui/engine_process.cpp`), not the king-bucket net.
-- The comment at the top of `search/src/basic_search_main.cpp` still says
-  "setoption (ignored)". That is outdated: `setoption` is fully handled in
+- `search/src/basic_search_main.cpp` (top comment) still says
+  "setoption (ignored)". `setoption` is fully handled in
   `search/src/uci.cpp`.
+- `search/include/search/basic_search.hpp` (top comment) still calls the
+  engine a "beginner" engine searched with "plain negamax + alpha-beta to a
+  fixed depth" that "reuses chess::Position and chess::MoveGenerator". The
+  search actually uses iterative deepening on `SearchBoard` with the
+  features listed in §1.
+- `engine_ui/chess_app.hpp` and `engine_ui/engine_process.hpp` still name
+  `nets/nn512_v1.nnue` as the *Opponent: NNUE* net, and so does the
+  comment next to `CHESS_SOURCE_DIR` in `CMakeLists.txt`. The code
+  (`defaultNnuePath()` in `engine_ui/engine_process.cpp`) loads
+  **`nets/nn_hka512_v1.nnue`**.
+- `CMakeLists.txt` still says `nnue.cpp` "picks its AVX2 kernels at run
+  time". v2 has no AVX2 kernels and no run-time CPU dispatch; the NNUE
+  loops are plain scalar code that the compiler vectorises.
 
 ---
 
@@ -225,7 +271,7 @@ If you want to understand the project from the ground up, read:
 2. [04_evaluation.md](04_evaluation.md) – how a position gets a score
 3. [03_search.md](03_search.md) – how the engine looks ahead and picks a move
 4. [05_uci_and_options.md](05_uci_and_options.md) – how other programs talk to the engine
-5. [06_gui_app.md](06_gui_app.md) – the desktop app
+5. [06_gui_app.md](06_gui_app.md) – the desktop app (and the macOS browser GUI)
 6. [07_move_classifier.md](07_move_classifier.md), [08_opening_book.md](08_opening_book.md), [09_move_variety.md](09_move_variety.md) – the newest features
 7. [10_testing_and_build.md](10_testing_and_build.md), [11_tools_and_nnue_training.md](11_tools_and_nnue_training.md) – building, testing, training
 8. [12_known_limits.md](12_known_limits.md) – what does not work well yet

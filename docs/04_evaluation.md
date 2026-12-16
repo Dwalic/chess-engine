@@ -24,10 +24,11 @@ inline int evaluateBoard(SearchBoard &board)
 }
 ```
 
-Every static evaluation inside the search (leaf nodes through `staticScore`, the
-"stand pat" score in quiescence, and the `staticEval` used by pruning such as
-reverse futility and null move) goes through `evaluateBoard`. See
-[03_search.md](03_search.md) for where those calls sit in the search.
+Every static evaluation inside the search goes through `evaluateBoard`: leaf
+nodes through `staticScore`, the "stand pat" score in quiescence, and the
+null-move pruning precondition (null move is only tried when
+`evaluateBoard(board) >= beta`). See [03_search.md](03_search.md) for where
+those calls sit in the search.
 
 Related chapters: [02_board_and_movegen.md](02_board_and_movegen.md) (the
 `SearchBoard` that keeps the evaluation up to date),
@@ -343,7 +344,9 @@ The engine supports two network types, both from `docs/NNUE_ENGINE_PLAN.md`:
 | Hidden size | 512 (per perspective) | 512 (per perspective) |
 | Architecture | 768 → 512 ×2 → SCReLU → 1 | (768×8) → 512 ×2 → SCReLU → 1 |
 | File size (exact, `ls -l nets/`) | **789 540 bytes** (~0.77 MB) | **6 294 564 bytes** (~6.0 MiB / 6.3 MB) |
-| Used by the GUI's "Opponent: NNUE" | **yes** (hard-coded `nets\nn512_v1.nnue`) | no (only via UCI `EvalFile`, e.g. the Lichess bot) |
+| Used by the Windows GUI's "Opponent: NNUE" | no (only via UCI `EvalFile`) | **yes** (hard-coded `nets\nn_hka512_v1.nnue`) |
+| macOS browser GUI (`mac/app.py`) | selectable ("NNUE v1") | selectable ("King-Bucket NNUE", the default) |
+| Training scripts still in `tools/nnue/` | no (removed in v2; the file still loads) | yes (`train_hka.py`, `export_hka.py`) |
 
 Both share the same code path; a plain net is simply the special case "one
 bucket, never mirrored".
@@ -524,12 +527,14 @@ SCReLU = **Squared Clipped ReLU**: `f(x) = clamp(x, 0, 1)²` in float terms.
 With the quantised accumulator the "1.0" is represented by `QA = 255`, so the
 integer version is `clamp(acc, 0, 255)²`. Negative values become 0, values
 above 255 saturate. Training uses the same activation
-(`.clamp(0.0, 1.0).square()` in `tools/nnue/train.py` / `train_hka.py`).
+(`.clamp(0.0, 1.0).square()` in `tools/nnue/train_hka.py`).
 
 ### 3.6 Quantisation (QA, QB)
 
 The net is trained in floating point, then converted to integers by the export
-scripts (`tools/nnue/export.py`, `tools/nnue/export_hka.py`):
+script `tools/nnue/export_hka.py` (king-bucket nets; the scripts that produced
+the plain `nn512_v1.nnue` were removed in v2, but they used the same
+quantisation):
 
 | Tensor | Stored as | Float → int |
 |---|---|---|
@@ -538,15 +543,13 @@ scripts (`tools/nnue/export.py`, `tools/nnue/export_hka.py`):
 | output weights `out_weights` | int16 | `round(w * QB)` = × 64 |
 | output bias `out_bias` | int32 | `round(b * QA * QB)` = × 16 320 |
 
-The exporters also clip int16 values to ±32767. During training all weights are
+The exporter also clips int16 values to ±32767, and clamps the merged
+feature weights to ±1.98 before quantising. During training the weights are
 clipped to ±1.98 (`CLIP = 1.98`), so after ×64 the output weights are at most
 ±127, and the feature weights at most ±505. The loader **rejects** a file whose
-output weights are outside −128…128 (see 3.10), because the SIMD kernel relies
-on `clamp(acc) * w` fitting in 16 bits (255 × 128 = 32 640 < 32 767).
-
-(Detail: the comment in `nnue.cpp` says "the exporter clips output weights to
-+-127". Strictly the exporters only clip to ±32767; the ±127 bound comes from
-the ±1.98 training clip. The effect is the same for the shipped nets.)
+output weights are outside −128…128 (see 3.12). Since `evaluate()` sums in 64
+bits this is no longer an overflow guard, only a sanity check that the file
+came from this training pipeline (the code comment says exactly that).
 
 The training "fake quantises" the weights in the forward pass so the trained
 float net already behaves like the integer one (see
@@ -579,10 +582,10 @@ eval_cp = 4112 * 400 / 16320 = 100   (100.78 truncated)
 
 Float check: 0.502² × 1.0 × 400 = 100.8 cp. ✓
 
-Overflow safety (from the code comments): each term is at most
-255 × 255 × 127 ≈ 8.3 M, so the scalar path sums blocks of 128 terms in int32
-and the blocks in int64. The final value is returned as `int` and then
-**clamped to ±20000** by `evaluateBoard`.
+Overflow safety: `x * x` (at most 255² = 65 025) is computed in int32, then
+widened to int64 before it is multiplied by `w`, and every term is added
+straight into an int64 `total`, so no intermediate sum can overflow. The final
+value is returned as `int` and then **clamped to ±20000** by `evaluateBoard`.
 
 Reference values (from `tools/nnue/test_positions*.txt`, Python integer
 emulation, which the C++ must match exactly):
@@ -620,9 +623,8 @@ A feature is packed as `code << 8 | square` (`packFeature`).
 
 1. **`enableNnue(net)`** (called by every new `Searcher`, i.e. at the start of
    each search, with `nnue::activeNetwork()`; if that is `nullptr` nothing
-   happens and psq is used). It allocates the stack and a `FinnyTable` the first
-   time, resets the finny table, and builds entry 0 (the root) for both
-   perspectives through `refreshPerspective`.
+   happens and psq is used). It allocates the stack the first time and builds
+   entry 0 (the root) for both perspectives through `refreshPerspective`.
 2. **`make(move)` is lazy**: it does *not* touch the 512 numbers. It only pushes
    a new entry recording what changed and marks it not computed:
    * normal move / promotion: `added = {piece-after-move on to}`,
@@ -634,7 +636,7 @@ A feature is packed as `code << 8 | square` (`packFeature`).
      `removed = {king on from, rook on rookFrom}` → `nAdd = 2`, `nSub = 2`.
    * the king keys are copied from the parent; then, **if the moving piece is
      a king and its own king key changed**, that perspective is rebuilt right
-     away from the finny table (see 3.9) and marked computed.
+     away with a full refresh (see 3.9) and marked computed.
 3. **`unmake(move)`** just does `--nnuePly_` (pop). Nothing to undo.
 4. **`evaluateNnue()`** calls `nnueAccumulator()`, which for each perspective
    walks back to the nearest computed ply, then replays the recorded changes
@@ -659,76 +661,64 @@ the opponent the king move is an ordinary feature change (king is a feature).
 `updatePerspective` handles exactly the three shapes that can happen:
 (1 add, 1 sub), (1 add, 2 sub), (2 add, 2 sub).
 
-### 3.9 King-bucket refresh: the "finny table"
+### 3.9 King-bucket refresh
 
 When a king moves into a different king key (bucket or mirror side), every
 feature index of that perspective changes, so an incremental update is
-impossible. A naive refresh would add ~30 rows. Instead the engine keeps a
-per-search cache (`struct FinnyTable`):
+impossible. `make()` therefore rebuilds that one perspective from scratch with
+`refreshPerspective(net, P, key, pieces, out)`:
 
-```cpp
-struct Entry { int16_t values[512]; uint64_t pieces[16]; };
-Entry entries[2][NumKingKeys];   // [perspective][kingKey] -> 2 x 16 entries
-```
+1. `out = ftBias`,
+2. for every piece code 1–6 and 9–14, walk that code's bitboard and add the
+   weight row of each piece (`addRow`), using the new king key.
 
-Each entry remembers the accumulator half for the last board seen with that
-(perspective, king key), plus that board as one bitboard per piece code.
-`refreshPerspective(net, table, P, key, pieces, out)`:
-
-1. for every piece code 1–6 and 9–14, compute `add = now & ~cached` and
-   `sub = cached & ~now` (bitboards),
-2. add/subtract only those rows into the cached entry,
-3. store the new bitboards, copy the entry to `out`.
-
-So a refresh costs only the *difference* from the last time that bucket was
-used — usually a handful of rows. `FinnyTable::reset` sets every entry to
-"bias with an empty board". Example: castling king side moves the White king
-e1 (bucket 3, mirrored) → g1 (bucket 1, mirrored), so it triggers one refresh of
-White's perspective; queen side e1 → c1 changes both bucket (3 → 2) and mirror
-(1 → 0).
+This costs one row per piece on the board (up to 32 rows), but it only happens
+on king moves that change the moving side's own king key. The other
+perspective is not refreshed: for it the king move is an ordinary feature
+change, applied lazily like any other move. Example: castling king side moves
+the White king e1 (bucket 3, mirrored) → g1 (bucket 1, mirrored), so it
+triggers one refresh of White's perspective; queen side e1 → c1 changes both
+bucket (3 → 2) and mirror (1 → 0).
 
 For plain nets the king key is always 0, so this path never triggers after the
 root.
 
-### 3.10 SIMD (AVX2) path and build flags
+### 3.10 Implementation: plain scalar loops, and build flags
 
-Two kernels in `nnue/src/nnue.cpp` have hand-written AVX2 versions:
+All NNUE kernels in `nnue/src/nnue.cpp` are plain scalar C++ loops; there are
+no hand-written SIMD intrinsics and no run-time CPU dispatch:
 
-| Kernel | Intrinsics | What it does |
-|---|---|---|
-| `updateAvx2<NA, NS>` | `_mm256_loadu_si256`, `_mm256_add_epi16`, `_mm256_sub_epi16`, `_mm256_storeu_si256` | `out = in + Σ added rows − Σ removed rows`, 16 int16 lanes per step (wraps exactly like the scalar int16 casts) |
-| `outputSumAvx2` | `_mm256_max_epi16` / `_mm256_min_epi16` (clamp 0..255), `_mm256_mullo_epi16` (x·w, fits in int16), `_mm256_madd_epi16` ((x·w)·x summed in pairs to int32), `_mm256_add_epi32`, then `_mm256_cvtepi32_epi64` + `_mm256_add_epi64` + `_mm_extract_epi64` to sum in int64 | the output layer sum `total` |
+| Function | Loop |
+|---|---|
+| `addRow` | `out[i] += w[i]` over 512 int16 values (used by both refresh functions) |
+| `updatePerspective` | one fused pass per shape: `out[i] = in[i] + a0[i] − s0[i]` (1 add, 1 sub), `… − s1[i]` (1 add, 2 sub), `… + a1[i] − s0[i] − s1[i]` (2 add, 2 sub); int16 results wrap via `static_cast<int16_t>` |
+| `evaluate` | `total += (int64)(x * x) * w[i]` with `x = clamp(a[i], 0, QA)`, for both halves |
 
-When they are compiled — the macro `NNUE_HAVE_AVX2_KERNELS` is 1 only if
-**all** of these hold: `__x86_64__`, GCC or Clang, and `__OPTIMIZE__`
-(an optimised build). The functions are marked
-`__attribute__((target("avx2")))`, so they are compiled even without `-mavx2`.
-Unoptimised builds use the plain loops on purpose (the code comment: MinGW GCC
-does not align 32-byte stack spills at `-O0`).
+These loops have fixed trip counts and no dependencies between lanes, so the
+compiler auto-vectorises them in optimised builds (`-O2`/`-O3`), using
+whatever vector width the target flags allow.
 
-When they are used — `useAvx2()`: if the file was compiled with `__AVX2__`
-(i.e. `-mavx2`) it is always true; otherwise it checks the CPU once with
-`__builtin_cpu_supports("avx2")`. If false, the scalar loops run. The scalar
-loops give **bit-identical** results.
-
-Build flags in `CMakeLists.txt`:
+Build flags in the top-level `CMakeLists.txt`:
 
 * `CHESS_RELEASE_ARCH` (cache string, default `-mavx2`) is added to **Release**
-  builds of all targets. The comment says AVX2 measured about 2.6× faster NNUE
-  search than plain SSE2, and `-march=native` was only ~10 % faster than
-  `-mavx2` on a Ryzen 7600X. Build with `-DCHESS_RELEASE_ARCH=` (empty) to turn
-  it off.
+  builds of all targets, so the auto-vectorised loops use 256-bit AVX2
+  registers. The comment says this measured about 2.6× faster NNUE search than
+  plain SSE2, and `-march=native` was only ~10 % faster than `-mavx2` on a
+  Ryzen 7600X. Build with `-DCHESS_RELEASE_ARCH=` (empty) to turn it off.
 * The `chess_nnue` library gets `-O2` even in **Debug** builds (GCC/Clang),
-  because the kernels are ~50× slower unoptimised. Therefore Debug builds also
-  get the run-time-dispatched AVX2 kernels.
+  because the loops are ~50× slower unoptimised.
 
-The full refresh / finny refresh use plain `addRow` / `subRow` loops, which the
-compiler auto-vectorises in optimised builds.
+The macOS build (`mac/CMakeLists.txt`) defaults to Release and sets no
+architecture flags, so it relies on the compiler's default vectorisation for
+the host CPU.
 
-Correctness: `tests/nnue_tests.cpp` checks incremental == full refresh over
-random games, colour-flip symmetry (a position and its colour-flipped twin must
-evaluate identically), and the trained nets against the PyTorch reference (see
-[10_testing_and_build.md](10_testing_and_build.md)).
+Correctness: `tests/nnue_tests.cpp` checks the file format round trip,
+incremental == full refresh after every make and unmake over random games (for
+both feature sets), colour-flip symmetry (a position and its colour-flipped
+twin must evaluate identically), and a trained net against the PyTorch
+reference positions (within 5 cp; by default `nets/nn512_v1.nnue` with
+`tools/nnue/test_positions.txt`). See
+[10_testing_and_build.md](10_testing_and_build.md).
 
 ### 3.11 The `.nnue` file format
 
@@ -843,7 +833,7 @@ The `eval` command always prints the psq score, and adds the `nnue eval` line
 `setoption name EvalFile value <path>` followed by `isready`, and only accepts
 the net if it sees a line starting with `info string NNUE network loaded`
 before `readyok`. The path comes from `defaultNnuePath()`: it looks for
-`nets\nn512_v1.nnue` next to the exe and up to four parent folders, then in the
+`nets\nn_hka512_v1.nnue` (the king-bucket net) next to the exe and up to four parent folders, then in the
 source folder baked in at build time (`CHESS_SOURCE_DIR`), and converts the hit
 to an absolute path with forward slashes. If nothing is found or the engine does
 not confirm, the app shows a "NNUE net not loaded" message box and refuses to
@@ -851,13 +841,23 @@ play that mode (instead of silently playing psq). Every mode switch starts a new
 engine process, so a loaded net can never leak into "Basic search" mode. See
 [06_gui_app.md](06_gui_app.md).
 
+**In the macOS browser GUI** (`mac/app.py`): the user picks one of three
+evaluators, "King-Bucket NNUE" (`nets/nn_hka512_v1.nnue`, the default),
+"NNUE v1" (`nets/nn512_v1.nnue`) or "Piece-square". `set_net` sends
+`setoption name EvalFile value <absolute path>` (or `<empty>` for
+piece-square) to the running `build/basic_search` process, then waits for
+`readyok`. Unlike the Windows app it does **not** check for the
+`NNUE network loaded` line, so a failed load silently falls back to psq. The
+same choice is applied to the separate classifier engine process.
+
 **Other users of the evaluator.**
 
 * The move classifier ([07_move_classifier.md](07_move_classifier.md)) calls
   `searchIterative`, so it uses whatever evaluator the process has. Inside the
   GUI app (which never loads a net in its own process) that is always **psq**.
   In the UCI engine with `MoveClassifiers` on *and* an `EvalFile` loaded, it
-  would use the NNUE.
+  uses the NNUE; the macOS GUI does exactly this with its classifier engine
+  process.
 * Move variety ([09_move_variety.md](09_move_variety.md)) compares root scores
   produced by the same search, so it uses the active evaluator too.
 
@@ -871,7 +871,7 @@ engine process, so a loaded net can never leak into "Basic search" mode. See
 | Phase / tapering | none | implicit (learned) |
 | King safety, pawn structure, mobility | none | implicit (learned); king buckets let the net use different weights per own-king zone |
 | Cost per node | one add/sub per changed piece | lazy 512-wide int16 update per ply + 1024-term output |
-| Speed | fastest | slower (NPS drops; AVX2 helps a lot) |
+| Speed | fastest | slower (NPS drops; building with `-mavx2` so the loops auto-vectorise to AVX2 helps a lot) |
 | Score granularity | coarse (steps of a few cp tied to squares) | fine, any integer |
 | Clamp in search | none (psq totals stay far below the mate range) | ±20000 |
 | Default | **yes** | only with `EvalFile` |
@@ -893,8 +893,12 @@ engine process, so a loaded net can never leak into "Basic search" mode. See
 * The transposition table is not cleared when `EvalFile` changes; entries from
   the previous evaluator may be reused until `ucinewgame` (which calls
   `clearSearchState()`) or until they are overwritten.
-* Release builds use `-mavx2` for all code by default, so those executables
-  need a CPU with AVX2.
-* The GUI's NNUE opponent always uses `nn512_v1.nnue` (option 1), not the
-  king-bucket net.
+* Release builds (top-level CMake) use `-mavx2` for all code by default, so
+  those executables need a CPU with AVX2. The NNUE code itself is plain
+  scalar C++ and relies on compiler auto-vectorisation.
+* The Windows GUI's NNUE opponent always uses `nn_hka512_v1.nnue` (option 2,
+  king buckets); the plain `nn512_v1.nnue` is only reachable through UCI
+  `EvalFile` or the macOS GUI. Its training scripts were removed in v2.
+* A king move that changes its own king bucket or mirror side costs a full
+  refresh of that perspective (one row per piece).
 * `Network` always reserves room for 8 buckets (~6 MiB) even for a plain net.

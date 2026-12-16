@@ -8,6 +8,7 @@ It is used in two places:
 |---|---|---|---|
 | Chess app (`engine_ui/chess_app.cpp`) | `Classify: Off/On` button | **Off** | Moves played on the board by a person (never the engine opponent's moves) |
 | UCI engine (`search/src/uci.cpp`) | `setoption name MoveClassifiers value true` | **false** | The last move of every `position ... moves ...` command |
+| macOS browser GUI (`mac/app.py`) | `Classify: Off/On` button (uses the UCI option above in a second `basic_search` process) | **Off** | Moves played on the board by a person (see [06_gui_app.md](06_gui_app.md) §13) |
 
 Source files:
 
@@ -43,14 +44,14 @@ searched.
             └──────────────┬───────────────┘
                            │ no
                            ▼
-        search 1: position BEFORE the move, depth 12  ──► engine best move + `best`
+        search 1: position BEFORE the move, depth 6   ──► engine best move + `best`
                            │
           played move == engine best move? ──yes──► played = best   (1 search)
                            │ no
           does the move end the game? ──checkmate──► played = "mate in 1 ply"
                            │           ──stalemate──► played = 0 cp
                            │ no
-        search 2: position AFTER the move, depth 11, score negated ──► `played`
+        search 2: position AFTER the move, depth 5, score negated ──► `played`
                            │
         isSacrifice(before, move)   (pure material test, no search)
                            │
@@ -66,7 +67,7 @@ All of these are `inline constexpr` in `search/include/search/move_classifier.hp
 | Constant | Value | Meaning |
 |---|---|---|
 | `kMoveClassifiersDefault` | `false` | Default of the app's Classify button and the UCI `MoveClassifiers` option |
-| `kClassifyDepth` | `12` | Search depth (plies) for the position **before** the move. The position after a non-best move is searched at `kClassifyDepth - 1` = **11** |
+| `kClassifyDepth` | `6` | Search depth (plies) for the position **before** the move. The position after a non-best move is searched at `kClassifyDepth - 1` = **5**. (It was 12 on `master`; v2 lowered it to 6.) |
 | `kClassifyMaxTimeMs` | `5000` | Safety cap per search in milliseconds (hard deadline). If reached, the deepest finished iteration is used |
 | `kWinProbPerCp` | `0.00368208` | Slope `k` of the win chance curve `W(cp) = 1 / (1 + e^(-k·cp))` (the same curve Lichess uses for win %) |
 | `kBestEpsilonCp` | `5` | A different move that loses at most 5 cp is still **best** |
@@ -235,7 +236,7 @@ if playedIsBest → Best, rule "same-move-as-engine"
 if bestMated or playedMates → Best
    rule "escapes-mate" (bestMated) or "finds-mate"
 ```
-This happens when the engine at depth 12 thought the position was lost to a mate but
+This happens when the engine at depth 6 thought the position was lost to a mate but
 the played move escapes (search 2 sees deeper into that line), or the played move leads
 to a mate the first search did not see.
 
@@ -432,7 +433,7 @@ MoveAnalysis analyzeMove(const chess::Position &before,
                          const AnalyzeLimits &limits = {});
 ```
 
-`AnalyzeLimits` fields: `depth` (default `kClassifyDepth` = 12), `maxTimeMs` (default
+`AnalyzeLimits` fields: `depth` (default `kClassifyDepth` = 6), `maxTimeMs` (default
 `kClassifyMaxTimeMs` = 5000), `stop` (optional `std::atomic<bool>*`), `book` (the caller
 decided it is a book move).
 
@@ -480,8 +481,9 @@ Never run two analyses at once or next to another search in the same process.
 ### 7.1 Cost
 
 * 1 search when the played move is the engine's move, 2 otherwise, 0 for a book move.
-* The header comment says depth 12 takes about 50–300 ms per search in a Release build
-  (this was measured when the feature was written; not re-measured for this document).
+* At depth 6 / 5 a search is short. On the PC used for this document a UCI session that
+  classified three moves (including engine start-up) took about 0.1 s in a Release build.
+  The header no longer gives a timing.
 * Each search is capped at 5000 ms.
 
 ### 7.2 `describeAnalysis()` – the one line summary
@@ -519,7 +521,7 @@ the start position. After the position is set up:
 
 1. `traceBook(start, moves)` (opening book, see [08](08_opening_book.md)).
 2. `limits.book = !moves.empty() && book.moveInBook.back()` – the last move is a book move.
-3. `analyzeMove(lastBefore, lastMove, lastHistory, limits)` with default depth 12 and 5 s cap.
+3. `analyzeMove(lastBefore, lastMove, lastHistory, limits)` with default depth 6 and 5 s cap.
 4. Prints `info string classify <describeAnalysis line>` and, if any book position was
    reached, appends ` opening <ECO> <name>` (the last matched opening).
 
@@ -543,7 +545,8 @@ Side effects in UCI mode worth knowing:
   until the 1–2 searches are done).
 * `analyzeMove` calls `clearSearchState()`, so the engine's transposition table is
   emptied before every classified `position` command.
-* It uses whatever the engine has been configured with (Hash, pruning switches, and the
+* It uses whatever the engine has been configured with (Hash, the three search switches
+  `TranspositionTable` / `Quiescence` / `RepetitionDetection`, and the
   NNUE network if `EvalFile` is set), because those are global.
 * Move variety is never applied: `varietyCp` lives in `SearchLimits` and the classifier
   builds fresh limits where it is 0.
@@ -588,7 +591,7 @@ or drag) use the default `humanMove = true`; the engine opponent's move is playe
    * starts the worker thread if it is not running and pushes the job.
 4. The worker (`classifierLoop`) takes jobs one by one, calls
    `search::analyzeMove(job.before, job.move, job.history, limits)` with the default
-   limits (depth 12, 5 s cap) and `limits.stop = &classifyAbort_`, stores the result and
+   limits (depth 6, 5 s cap) and `limits.stop = &classifyAbort_`, stores the result and
    posts `kClassifyDoneMessage` (`WM_APP + 2`) to the window.
 5. `onClassificationDone()` on the UI thread keeps a result only if: it is `ok`, Classify
    is still on, the generation matches (no new game / FEN load since), and the game
@@ -649,7 +652,7 @@ Where badges appear:
 | `mateTests` | All mate rules (table in §5.2) |
 | `brilliantTests` | Brilliant upgrade rules (table in §5.2) |
 | `sacrificeTests` | `isSacrifice` and `given` on 11 real positions (table in §6.4) |
-| `analysisTests` | Real searches at depth 8: Qh5?? hangs the queen → blunder with 2 searches; Scholar's mate Qxf7# → best, mate in 1 ply, 1 search; missing it (a3) → blunder `throws-away-forced-mate`; Qd8+!! → brilliant; g3 instead → blunder; 1.e4 at depth 12 → best, excellent or good; determinism (1.Nh3 twice at depth 10); stop flag → not ok; illegal move → not ok |
+| `analysisTests` | Real searches at depth 8: Qh5?? hangs the queen → blunder with 2 searches; Scholar's mate Qxf7# → best, mate in 1 ply, 1 search; missing it (a3) → blunder `throws-away-forced-mate`; Qd8+!! → brilliant; g3 instead → blunder; 1.e4 at `kClassifyDepth` (6) → best, excellent or good; determinism (1.Nh3 twice at depth 5); stop flag → not ok; illegal move → not ok |
 | `defaultOffTests` | Default is off; `uci` lists `option name MoveClassifiers type check default false`; off prints nothing; on prints `info string classify move d1h5 class …`; off again prints nothing; `position startpos` without moves prints nothing |
 
 Book label tests are in `tests/opening_book_tests.cpp` (see [08](08_opening_book.md)).
@@ -665,9 +668,11 @@ ctest --test-dir cmake-build-docs -R chess_move_classifier --output-on-failure
 ## 11. Caveats (also listed in [12_known_limits.md](12_known_limits.md))
 
 * **The judge is only as good as the engine.** Labels come from `basic_search` at depth
-  12 with the piece-square evaluation (in the app). Example: the engine scores 1.e4 about
-  0.4 pawns below 1.d4, so 1.e4 (when not covered by the book) can come out as only
-  "good". In practice 1.e4 is a book move, so the book label hides this.
+  6 with the piece-square evaluation (in the Windows app). A shallow psq search has its
+  own taste: in the ctest run for this document 1.e4 came out as *best* (the engine's own
+  choice at depth 6), while at depth 5 the same start position gives `bestmove d2d4`, so
+  one ply changes the engine's favourite. In practice opening moves are usually labelled
+  *book* first.
 * **Coarse piece-square scores** make small differences noisy; the 5 cp "best" window is
   narrow compared with the noise.
 * **The sacrifice test is material only.** It ignores checks, mates, pins and quiet
@@ -675,9 +680,9 @@ ctest --test-dir cmake-build-docs -R chess_move_classifier --output-on-failure
   of a later quiet move is still counted (the "not worse" rule then decides), and a
   "sacrifice" that the opponent cannot accept because of a mate threat is still counted
   as giving material.
-* **Brilliant needs best or excellent.** A strong sacrifice that the engine at depth 12
+* **Brilliant needs best or excellent.** A strong sacrifice that the engine at depth 6
   does not understand will not be brilliant.
-* **Depth horizon.** Search 1 at depth 12 and search 2 at depth 11 can disagree near
+* **Depth horizon.** Search 1 at depth 6 and search 2 at depth 5 can disagree near
   tactics; step 4 ("escapes-mate", "finds-mate") exists for exactly that.
 * **UCI mode** clears the engine's hash table on every classified `position` command and
   blocks that command while it searches.

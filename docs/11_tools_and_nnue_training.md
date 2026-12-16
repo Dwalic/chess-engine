@@ -1,23 +1,31 @@
 # 11. Tools and the NNUE Training Pipeline
 
-This chapter explains every script and helper program in `tools/` and
-`perf_old/`, and how the two NNUE networks shipped in `nets/` were produced:
-from the raw Lichess evaluation database, through the C++ converter, the
-PyTorch trainers and the exporters, to the `.nnue` files that the engine loads
-with `setoption name EvalFile value <path>`.
+This chapter explains every script and helper program in `tools/`, and how
+the NNUE networks shipped in `nets/` are produced: from the raw Lichess
+evaluation database, through the C++ converter, the PyTorch trainer and the
+exporter, to the `.nnue` files that the engine loads with
+`setoption name EvalFile value <path>`.
 
 How the engine *uses* a net at run time (feature indexing, accumulators,
-incremental updates, SIMD, file loading) is in
+incremental updates, file loading) is in
 [04_evaluation.md](04_evaluation.md). The opening-book generator is only
 summarised here; the full story is in [08_opening_book.md](08_opening_book.md).
 Words like SCReLU, QA, QB, bucket and accumulator are explained in
 [13_glossary.md](13_glossary.md).
 
-Everything below was checked against the scripts at commit `ecffeb3`. Numbers
+Everything below describes the scripts on branch `chess-engine-v2`. Numbers
 marked *(local log)* come from log files on the owner's PC that are **not**
 in git (`data/processed/*/convert.log`, `models/*/train_meta.json`,
 `models/*/train_log.csv`); they describe the runs that produced the
 committed nets.
+
+**v2 note.** Only the king-bucket pipeline (option 2) is still in the repo.
+The option 1 net `nets/nn512_v1.nnue` (plain 768 features) is still committed
+and still loads, and its reference file `tools/nnue/test_positions.txt` is
+still used by the `chess_nnue` test, but the Python scripts that trained,
+exported and checked it were deleted in v2, together with the data
+subsampler, the opening-file generator, the reference-position generators and
+the old `perf_old/` speed bench.
 
 ---
 
@@ -26,18 +34,11 @@ committed nets.
 | Path | Language | Role |
 |---|---|---|
 | `tools/nnue/convert_lichess.cpp` | C++ (CMake target `convert_lichess`) | Streams the Lichess eval DB from stdin and writes 72-byte training records |
-| `tools/nnue/subsample.py` | Python | Randomly picks N records from a record file |
-| `tools/nnue/train.py` | Python + PyTorch (CUDA) | Trains **option 1**: 768 → 512×2 → 1 SCReLU |
-| `tools/nnue/train_hka.py` | Python + PyTorch (CUDA) | Trains **option 2**: (768 × 8 king buckets) → 512×2 → 1 SCReLU |
-| `tools/nnue/export.py` | Python | Quantises an option 1 checkpoint and writes the `.nnue` file |
-| `tools/nnue/export_hka.py` | Python | Same for option 2 (feature set 2) |
-| `tools/nnue/check_quant.py` | Python | Writes `tools/nnue/test_positions.txt` (reference evals for the C++ test) |
-| `tools/nnue/check_quant_hka.py` | Python | Writes `tools/nnue/test_positions_hka.txt` |
+| `tools/nnue/train_hka.py` | Python + PyTorch (CUDA) | Trains the king-bucket net (**option 2**): (768 × 8 king buckets) → 512×2 → 1 SCReLU |
+| `tools/nnue/export_hka.py` | Python | Quantises a `train_hka.py` checkpoint and writes the `.nnue` file (feature set 2); self-contained |
 | `tools/nnue/test_positions.txt` | data | 1,006 reference positions for `nn512_v1.nnue` (+1 header line) |
 | `tools/nnue/test_positions_hka.txt` | data | 1,012 reference positions for `nn_hka512_v1.nnue` (+1 header line) |
-| `tools/nnue/make_openings.py` | Python | Picks balanced positions from the training data as an EPD opening file for cutechess |
 | `tools/nnue/bench_nps.sh` | Bash | Fixed-depth nodes / nps comparison of psq vs one or more nets |
-| `perf_old/bench.py` | Python | Older speed bench (psq or NNUE) through UCI |
 | `tools/openings/gen_openings.py` | Python | Generates `search/src/opening_book_data.inc` from the lichess openings TSVs |
 | `pyproject.toml` | config | Python project metadata |
 
@@ -62,19 +63,19 @@ final `.nnue` files in `nets/` are committed.
         ▼
  data/processed/<run>/all.bin           (72 bytes per position)
         │
-        │  (option 1 only) subsample.py --count 50000000  →  train50m.bin
         ▼
- train.py  /  train_hka.py              (PyTorch on the GPU, quantisation-aware)
+ train_hka.py                           (PyTorch on the GPU, quantisation-aware)
         │   writes models/<run>/best.pt, last.pt, train_log.csv, train_meta.json
         ▼
- export.py  /  export_hka.py            (round to int16, write header + checksum)
+ export_hka.py                          (round to int16, write header + checksum)
         │
         ▼
- nets/nn512_v1.nnue  /  nets/nn_hka512_v1.nnue
+ nets/nn_hka512_v1.nnue
         │
-        │  check_quant.py / check_quant_hka.py   (PyTorch vs Python integer emulation)
         ▼
- tools/nnue/test_positions*.txt  ──►  ctest chess_nnue / chess_nnue_hka (C++ must match)
+ tools/nnue/test_positions_hka.txt  ──►  ctest chess_nnue_hka (C++ must match)
+                                         (reference file committed; its generator
+                                          is no longer in the repo, see section 7)
         │
         ▼
  basic_search.exe:  setoption name EvalFile value C:/.../nets/<net>.nnue
@@ -133,8 +134,8 @@ This is a hard rule from the owner, and the converter is built around it:
    decompressing the database to disk; it was restarted with streaming.
 
 The rule is repeated in the converter's header comment ("The database is
-NEVER decompressed to disk. Pipe it in"), in `CMakeLists.txt` and in the
-docstring of `train_hka.py`.
+NEVER decompressed to disk. Pipe it in") and in the comment above the
+`convert_lichess` target in `CMakeLists.txt`.
 
 > **Important:** run the pipe in **Git Bash or cmd.exe, not Windows
 > PowerShell 5.1**. PowerShell 5.1 re-encodes text piped between native
@@ -242,34 +243,13 @@ en passant square or move counters are stored (the network does not use them).
 
 ---
 
-## 5. Step 2 (option 1 only): `subsample.py`
+## 5. Step 2: training with `train_hka.py`
+
+### 5.1 Command and arguments
 
 ```bash
-python tools/nnue/subsample.py --src data/processed/nn512_v1/all.bin \
-    --out data/processed/nn512_v1/train50m.bin --count 50000000
-```
-
-| Argument | Default | Meaning |
-|---|---|---|
-| `--src` | required | Input record file |
-| `--out` | required | Output record file |
-| `--count` | 50,000,000 | Records to keep (or all if the file is smaller) |
-| `--seed` | 1 | NumPy random seed |
-
-It memory-maps the file as 72-byte blobs, picks `count` distinct random
-indexes, **sorts them** (so the output keeps file order) and writes them in
-chunks of 2,000,000. On the owner's PC only `train50m.bin` (3.6 GB = 50 M ×
-72 bytes) is left in `data/processed/nn512_v1/` *(local)*.
-
----
-
-## 6. Step 3a: training option 1 with `train.py`
-
-### 6.1 Command and arguments
-
-```bash
-python tools/nnue/train.py --data data/processed/nn512_v1/all.bin \
-    --out models/nn512_v1 --max-positions 50000000 --budget-min 95
+python tools/nnue/train_hka.py --data data/processed/hka512_v1/all.bin \
+    --out models/hka512_v1 --max-positions 142000000 --epochs 20
 ```
 
 | Argument | Default | Meaning |
@@ -277,10 +257,9 @@ python tools/nnue/train.py --data data/processed/nn512_v1/all.bin \
 | `--data` | required | Record file (72-byte records) |
 | `--out` | required | Output folder for checkpoints and logs |
 | `--hidden` | 512 | Accumulator size per perspective |
-| `--max-positions` | 50,000,000 | Use at most this many records (random subset if the file is bigger) |
-| `--val-frac` | 0.01 | Fraction held out for validation (1 %) |
-| `--epochs` | 40 | Maximum number of epochs |
-| `--budget-min` | 95.0 | Time budget in minutes; the epoch count is reduced to fit |
+| `--max-positions` | 135,000,000 | Use at most this many records (random subset if the file is bigger) |
+| `--val-frac` | 0.005 | Fraction held out for validation (0.5 %) |
+| `--epochs` | 20 | Number of epochs (fixed; there is no time budget) |
 | `--batch` | 16384 | Batch size |
 | `--lr` | 1e-3 | Start learning rate |
 | `--lr-end` | 1e-5 | Final learning rate (cosine decay) |
@@ -289,118 +268,24 @@ python tools/nnue/train.py --data data/processed/nn512_v1/all.bin \
 It needs a CUDA GPU (`torch.device("cuda")` is hard-coded; there is no CPU
 fallback in the script).
 
-### 6.2 The model
+### 5.2 The model
 
 ```text
-features (≤32 per side) ──► EmbeddingBag(769 × 512, sum) + bias ──► acc_stm   (512)
-                                                                    acc_nstm  (512)
+features (≤32 per side) ──► embedding_bag(6144+1 × 512, sum) + bias ──► acc_stm   (512)
+                                                                      acc_nstm  (512)
 concat(acc_stm, acc_nstm) ──► clamp(0, 1)² (SCReLU) ──► Linear(1024 → 1) ──► output
 eval_cp = 400 × output
 ```
 
-- `nn.EmbeddingBag(INPUTS + 1, hidden, mode="sum", padding_idx=768)`: summing
-  the rows of the active features **is** the accumulator. Row 768 is padding
-  for empty slots (always zero).
-- One shared weight matrix and one bias for both perspectives.
-- Initialisation: feature weights normal(0, 0.05), padding row zeroed, bias 0.
-- The side to move's accumulator comes first (`perspective_indices` swaps the
-  White/Black index lists when Black is to move).
+- `F.embedding_bag(..., mode="sum", padding_idx=6144)`: summing the rows of
+  the active features **is** the accumulator. A zero row 6144 is appended as
+  padding for empty slots.
+- One shared feature weight matrix and one bias for both perspectives.
+- The side to move's accumulator comes first (`perspective_indices` returns
+  the side to move's index list first).
 - The output is in units of 400 cp (`SCALE = 400`).
 
-### 6.3 Loss, targets and scaling
-
-```python
-target = sigmoid(clamp(score, -3000, 3000) / 400)
-loss   = mean((sigmoid(output) - target) ** 2)
-```
-
-- **MSE in "win probability" space.** Both the prediction and the Stockfish
-  score are squashed with a sigmoid of scale 400 cp, so a 100 cp error in a
-  balanced position costs much more than a 100 cp error at +2000.
-- Scores are clamped to **±3000** cp before the sigmoid (`CP_CLAMP`), so huge
-  values (up to the ±10000 stored by the converter) do not give large
-  gradients.
-- There is no WDL (game result) mixing; the database has no results.
-
-### 6.4 Quantisation-aware training and clipping
-
-The net will run in the engine as int16 integers with **QA = 255** (feature
-weights and bias) and **QB = 64** (output weights). To make the integer net
-match the float net closely:
-
-- **Fake quantisation in the forward pass:** `fake_quant(w, q) = w +
-  (round(w*q)/q − w).detach()`. The forward pass uses weights rounded to the
-  integer grid (feature weights and bias on the ×255 grid, output weights on
-  ×64, output bias on ×255·64), while the gradient passes straight through as
-  if there were no rounding (a *straight-through estimator*).
-- **Clipping after every step:** feature weights, feature bias and output
-  weights are clamped to **±1.98** (`CLIP`). After ×255 that is at most ±505;
-  32 pieces × 505 ≈ 16k still fits in int16 for the accumulator, and 1.98 × 64
-  ≈ 127 keeps every output weight within ±128, which the C++ output layer
-  relies on so that `clamp(acc) × w` fits in 16 bits.
-
-### 6.5 Optimiser, schedule and epochs
-
-- **Adam** (`torch.optim.Adam`) with learning rate set every step by a cosine
-  schedule: `lr = lr_end + 0.5 (lr − lr_end)(1 + cos(π · step / total_steps))`,
-  from 1e-3 down to 1e-5. (The plan doc said AdamW; the code uses plain Adam
-  with no weight decay.)
-- **Automatic epoch count:** 200 warm-up steps are timed first; then
-  `epochs = max(1, min(--epochs, budget / (epoch_time × 1.05)))`, where
-  `budget = budget_min × 60 − time already spent`. Warm-up steps are real
-  training steps done at about the start learning rate.
-- Every epoch the training data order is reshuffled on the GPU
-  (`torch.randperm`).
-
-### 6.6 Data handling (no data loader)
-
-The whole sampled dataset is moved to the **GPU once**: features as int16
-`[N, 32]`, scores int16, side to move uint8 (about 64 bytes per position),
-loaded in sorted chunks of 4,000,000 records (sequential disk reads, low
-host RAM use). Batches are then just index slices on the GPU. 50 M
-positions take about 3.3 GB of GPU memory, which fits in the RTX 4060's 8 GB.
-
-### 6.7 Outputs
-
-In `--out` (e.g. `models/nn512_v1/`, git-ignored):
-
-| File | Content |
-|---|---|
-| `epoch_NNN.pt` | Checkpoint after every epoch (`model`, `hidden`, `epoch`, `train_loss`, `val_loss`) |
-| `last.pt` | Latest checkpoint |
-| `best.pt` | Checkpoint with the lowest validation loss |
-| `train_log.csv` | Per epoch: `epoch, train_loss, val_loss, val_cp_mae_lt500, lr, seconds` |
-| `train_meta.json` | Summary (positions, epochs, batch, lrs, losses, minutes, ms per step) |
-
-`val_cp_mae_lt500` is the mean absolute error in centipawns on validation
-positions whose Stockfish score is below 500 cp in absolute value; it is the
-most human-readable accuracy number.
-
-The run that produced `nets/nn512_v1.nnue` *(local log, `train_meta.json`)*:
-50,000,000 positions (49,500,000 train / 500,000 validation), **45 epochs**
-(so it was started with a larger `--epochs` than the default 40), batch
-16384, lr 1e-3 → 1e-5, 24.6 ms per step, 54 minutes, best validation loss
-0.00705, final validation cp MAE (|cp| < 500) about **79 cp**.
-
----
-
-## 7. Step 3b: training option 2 with `train_hka.py`
-
-Same output layer, loss, quantisation, clipping, schedule and data format as
-option 1. The differences:
-
-### 7.1 Command and arguments
-
-```bash
-python tools/nnue/train_hka.py --data data/processed/hka512_v1/all.bin \
-    --out models/hka512_v1 --max-positions 135000000 --budget-min 75
-```
-
-Arguments are the same as `train.py` except the defaults
-`--max-positions 135000000`, `--val-frac 0.005` (0.5 %) and
-`--budget-min 75`.
-
-### 7.2 King-bucket features (HalfKA-lite)
+### 5.3 King-bucket features (HalfKA-lite)
 
 `BUCKETS = 8`, `INPUTS = 768 × 8 = 6144` (+1 padding row). For perspective
 `P` (0 = White, 1 = Black) with its own king on square `ks`:
@@ -428,7 +313,7 @@ So the king's home rank gets four fine buckets, the second rank two, ranks 3–4
 one, and ranks 5–8 one. This must match `kingBucketLayout` / `featureIndex`
 in `nnue/include/nnue/nnue.hpp` (the C++ test `chess_nnue_hka` proves it does).
 
-### 7.3 Factoriser
+### 5.4 Factoriser
 
 The model has two feature weight tensors:
 
@@ -439,48 +324,111 @@ The model has two feature weight tensors:
 The weights actually used are `merged = ft_b + ft_f` (broadcast over the
 buckets), reshaped to `[6144, 512]` and clamped to ±1.98. Because every
 bucket shares `ft_f`, rarely seen king positions (for example a king on rank
-6) still benefit from what was learned in common positions. Clipping: `ft_b`
-to ±3.96 (2 × CLIP), `ft_f`, bias and output weights to ±1.98. Only the merged
-matrix is exported.
+6) still benefit from what was learned in common positions. Only the merged
+matrix is exported, so the factoriser costs nothing at run time.
 
-### 7.4 Compact GPU storage
+### 5.5 Loss, targets and scaling
 
+```python
+target = sigmoid(clamp(score, -3000, 3000) / 400)
+loss   = mean((sigmoid(output) - target) ** 2)
+```
+
+- **MSE in "win probability" space.** Both the prediction and the Stockfish
+  score are squashed with a sigmoid of scale 400 cp, so a 100 cp error in a
+  balanced position costs much more than a 100 cp error at +2000.
+- Scores are clamped to **±3000** cp before the sigmoid (`CP_CLAMP`), so huge
+  values (up to the ±10000 stored by the converter) do not give large
+  gradients.
+- There is no WDL (game result) mixing; the database has no results.
+
+### 5.6 Quantisation-aware training and clipping
+
+The net will run in the engine as int16 integers with **QA = 255** (feature
+weights and bias) and **QB = 64** (output weights). To make the integer net
+match the float net closely:
+
+- **Fake quantisation in the forward pass:** `fake_quant(w, q) = w +
+  (round(w*q)/q − w).detach()`. The forward pass uses weights rounded to the
+  integer grid (merged feature weights and bias on the ×255 grid, output
+  weights on ×64, output bias on ×255·64), while the gradient passes straight
+  through as if there were no rounding (a *straight-through estimator*).
+- **Clipping after every step:** `ft_f`, the feature bias and the output
+  weights are clamped to **±1.98** (`CLIP`), `ft_b` to ±3.96 (2 × CLIP); the
+  merged matrix is clamped to ±1.98 when it is built. After ×255 that is at
+  most ±505; 32 pieces × 505 ≈ 16k still fits in int16 for the accumulator,
+  and 1.98 × 64 ≈ 127 keeps every output weight within ±128, which the C++
+  output layer relies on so that `clamp(acc) × w` fits in 16 bits.
+
+### 5.7 Optimiser and schedule
+
+- **Adam** (`torch.optim.Adam`) with learning rate set every step by a cosine
+  schedule: `lr = lr_end + 0.5 (lr − lr_end)(1 + cos(π · step / total_steps))`,
+  from 1e-3 down to 1e-5, where `total_steps = epochs × (n_train // batch)`.
+  (The plan doc said AdamW; the code uses plain Adam with no weight decay.)
+- The number of epochs is exactly `--epochs`.
+- Every epoch the training data order is reshuffled on the GPU
+  (`torch.randperm`).
+
+### 5.8 Data handling: compact GPU storage, no data loader
+
+The file is memory-mapped; if it has more than `--max-positions` records a
+sorted random subset is taken, then split into validation and training sets.
 Instead of 32 feature indexes, every position is stored on the GPU as a
 **packed board**: 64 squares × 4 bits = 32 bytes (`0` empty, `1 + colour*6 +
-type`), plus score and side to move = **35 bytes per position**. The
-king-bucket indexes are rebuilt for every batch by `perspective_indices`
-(find both kings, compute bucket and mirror, build indexes, sort so padding
-goes last). Data is moved to the GPU in chunks of 500,000.
+type`), plus score and side to move = **35 bytes per position**. Data is moved
+to the GPU in chunks of 500,000 (sorted indexes, so disk reads are
+sequential). The king-bucket indexes are rebuilt for every batch by
+`perspective_indices` (find both kings, compute bucket and mirror, build
+indexes, sort so padding goes last). Batches are then just index slices on
+the GPU.
 
-### 7.5 Outputs and the real run
+### 5.9 Outputs and the real run
 
-Same files as option 1 except there are no per-epoch `epoch_NNN.pt` files
-(only `last.pt` and `best.pt`); checkpoints also store `buckets`.
+In `--out` (e.g. `models/hka512_v1/`, git-ignored):
+
+| File | Content |
+|---|---|
+| `last.pt` | Latest checkpoint (`model`, `hidden`, `epoch`, `buckets`, `train_loss`, `val_loss`) |
+| `best.pt` | Checkpoint with the lowest validation loss |
+| `train_log.csv` | Per epoch: `epoch, train_loss, val_loss, val_cp_mae_lt500, lr, seconds` |
+| `train_meta.json` | Summary (positions, train / val counts, epochs, batch, lrs, buckets, losses, minutes) |
+
+`val_cp_mae_lt500` is the mean absolute error in centipawns on validation
+positions whose Stockfish score is below 500 cp in absolute value; it is the
+most human-readable accuracy number.
 
 The run that produced `nets/nn_hka512_v1.nnue` *(local log)*: 141,673,732
 positions (all records of `all.bin`; so `--max-positions` was raised above the
 default), 140,965,364 train / 708,368 validation, **20 epochs**, batch 16384,
 28.1 ms per step, 89 minutes, best validation loss 0.006355, final validation
-cp MAE (|cp| < 500) about **76 cp** (option 1: about 79 cp).
+cp MAE (|cp| < 500) about **76 cp**. (That run used an earlier version of the
+script that picked the epoch count from a time budget; the current script
+simply runs `--epochs`, default 20.)
+
+For comparison, the option 1 net `nn512_v1` (plain 768 features, trained by
+the now-removed option 1 script on a 50 M subsample) reached about **79 cp**
+*(local log)*.
 
 ---
 
-## 8. Step 4: export to `.nnue`
+## 6. Step 3: export to `.nnue`
 
 ```bash
-python tools/nnue/export.py     --ckpt models/nn512_v1/best.pt  --out nets/nn512_v1.nnue
 python tools/nnue/export_hka.py --ckpt models/hka512_v1/best.pt --out nets/nn_hka512_v1.nnue
 ```
 
-Both take only `--ckpt` and `--out`. `export_hka.py` refuses to write to a
-path ending in `nets/nn512_v1.nnue` (so it can never overwrite the option 1
-net) and imports `MAGIC, QA, QB, SCALE, VERSION, fnv1a` from `export.py`.
+It takes only `--ckpt` and `--out` and is self-contained: `MAGIC`, `VERSION`,
+`QA`, `QB`, `SCALE`, `CLIP` and the FNV-1a function are defined in the script
+itself. It does **not** protect any output path, so write to a new file name
+if you do not want to overwrite a committed net. It prints the output size,
+hidden size, bucket count and the checkpoint's epoch and validation loss.
 
-### 8.1 Quantisation
+### 6.1 Quantisation
 
 | Tensor | Float source | Integer | Type |
 |---|---|---|---|
-| Feature weights | `ft.weight[:768]` (option 1) or merged `ft_b + ft_f`, clamped ±1.98 (option 2) | `round(w × 255)` | int16 |
+| Feature weights | merged `ft_b + ft_f`, reshaped to `[6144][512]`, clamped ±1.98 | `round(w × 255)` | int16 |
 | Feature bias | `ft_bias` | `round(b × 255)` | int16 |
 | Output weights | `out.weight` (1024 values, side to move first) | `round(w × 64)` | int16 |
 | Output bias | `out.bias` | `round(b × 255 × 64)` | int32 |
@@ -490,11 +438,12 @@ because of the ±1.98 training clip). The rounding is exactly the rounding the
 training forward pass already used, so the exported net reproduces the
 trained float net to within the rounding of the final integer divisions.
 
-### 8.2 File layout
+### 6.2 File layout
 
-All little-endian:
+All little-endian. The engine also still loads feature set 1 files (the
+committed `nn512_v1.nnue`), so both columns are shown:
 
-| Part | Type | Option 1 | Option 2 |
+| Part | Type | Feature set 1 (`nn512_v1`) | Feature set 2 (`export_hka.py`) |
 |---|---|---|---|
 | magic `0x45554E4E` ("NNUE") | uint32 | ✓ | ✓ |
 | version | uint32 | 1 | 1 |
@@ -509,9 +458,9 @@ All little-endian:
 | output bias | int32 | 1 value | 1 value |
 | checksum | uint32 | FNV-1a 32 of all bytes before it | same |
 
-Sizes: option 1 = 28 + 786,432 + 1,024 + 2,048 + 4 + 4 = **789,540 bytes**;
-option 2 = 28 + 6,291,456 + 1,024 + 2,048 + 4 + 4 = **6,294,564 bytes**
-(about 6.3 MB). Both match the files in `nets/`.
+Sizes: feature set 1 = 28 + 786,432 + 1,024 + 2,048 + 4 + 4 = **789,540
+bytes**; feature set 2 = 28 + 6,291,456 + 1,024 + 2,048 + 4 + 4 =
+**6,294,564 bytes** (about 6.3 MB). Both match the files in `nets/`.
 
 FNV-1a 32: start `h = 2166136261`; for each byte `h = (h XOR byte) ×
 16777619 mod 2^32`.
@@ -525,90 +474,53 @@ What happens on a bad `EvalFile` path is in
 
 ---
 
-## 9. Step 5: verifying the quantised net
+## 7. Step 4: the reference positions
 
-```bash
-python tools/nnue/check_quant.py --ckpt models/nn512_v1/best.pt \
-    --nnue nets/nn512_v1.nnue --data data/processed/nn512_v1/all.bin \
-    --out tools/nnue/test_positions.txt --count 1000
+`tools/nnue/test_positions.txt` (for `nn512_v1.nnue`) and
+`tools/nnue/test_positions_hka.txt` (for `nn_hka512_v1.nnue`) are committed
+data files. The Python scripts that generated them were removed in v2, so
+they can no longer be regenerated from the repo; for a newly trained net you
+would need to write a new generator. What the files contain:
 
-python tools/nnue/check_quant_hka.py --ckpt models/hka512_v1/best.pt \
-    --nnue nets/nn_hka512_v1.nnue --data data/processed/hka512_v1/all.bin \
-    --out tools/nnue/test_positions_hka.txt --count 1000
-```
+- A header line starting with `#`, then one line per position:
+  `fen | pytorch float cp | python integer emulation cp`. FENs are written
+  with castling `-` and counters `0 1`.
+- The positions are a few fixed FENs (start position, after 1.e4, Kiwipete,
+  the perft endgame, K+Q v K with each side to move; the king-bucket file
+  adds castled kings, queenside castled kings, bare kings and back-rank rook
+  positions) plus about 1,000 random positions from the training data.
+- The float column is the PyTorch evaluation of the trained checkpoint; the
+  integer column is a pure-Python emulation of the C++ integer evaluation
+  computed from the `.nnue` bytes:
 
-Arguments: `--ckpt`, `--nnue`, `--data`, `--out` (all required), `--count`
-(default 1000), `--seed` (default 7).
+  ```text
+  for each perspective (side to move first):
+      x = clamp(acc, 0, QA)
+      total += sum((x * out_w) * x)
+  output  = trunc_div(total, QA) + out_bias
+  eval_cp = trunc_div(output * 400, QA * QB)
+  ```
 
-What they do:
+  (`trunc_div` rounds towards zero like C++ integer division.)
 
-1. Load the PyTorch checkpoint and the exported `.nnue` file.
-2. Take a few fixed FENs (6 in `check_quant.py`: start position, after 1.e4,
-   Kiwipete, the perft endgame, K+Q v K with each side to move; plus 6 extra
-   king-bucket positions in `check_quant_hka.py`: castled kings, queenside
-   castled kings, bare kings, back-rank rook positions) and `--count` random
-   positions from the dataset.
-3. For each position compute (a) the **PyTorch float** eval in cp and (b) a
-   **pure-Python integer emulation** of the C++ eval, built from the `.nnue`
-   bytes with exactly the C++ formula:
-
-   ```text
-   for each perspective (side to move first):
-       x = clamp(acc, 0, QA)
-       total += sum((x * out_w) * x)
-   output  = trunc_div(total, QA) + out_bias
-   eval_cp = trunc_div(output * 400, QA * QB)
-   ```
-
-   (`trunc_div` rounds towards zero like C++ integer division.) The
-   king-bucket version builds its features from the FEN with a plain loop,
-   independent of the vectorised trainer code, so it also cross-checks the
-   trainer's indexing.
-4. Write `fen | pytorch float cp | python integer emulation cp` lines (FENs are
-   written with castling `-` and counters `0 1`) and print the mean / max
-   difference.
-
-The files hold 1,006 and 1,012 positions. The C++ test (`chess_nnue`,
+The files hold 1,006 and 1,012 positions. The C++ tests (`chess_nnue`,
 `chess_nnue_hka`, see [10_testing_and_build.md](10_testing_and_build.md))
-then requires the C++ eval to be **identical** to the Python integer column
-for every position and within 5 cp of the float column. Measured: mean
-difference 0.51 cp / 0.50 cp, max 1.01 / 1.02 cp.
+require the C++ eval to be **identical** to the integer column for every
+position and within 5 cp of the float column. When the files were made, the
+mean float/integer difference was 0.51 cp / 0.50 cp and the max 1.01 / 1.02
+cp.
 
 ---
 
-## 10. Helper and benchmark tools
+## 8. Helper and benchmark tools
 
-### 10.1 `make_openings.py`: opening positions for matches
-
-```bash
-python tools/nnue/make_openings.py --data data/processed/nn512_v1/train50m.bin \
-    --out matches/openings_lichess_balanced.epd --count 500
-```
-
-| Argument | Default | Meaning |
-|---|---|---|
-| `--data` | required | Record file |
-| `--out` | required | EPD output |
-| `--count` | 500 | Number of openings |
-| `--max-cp` | 40 | Keep only positions with \|Stockfish cp\| ≤ 40 (balanced) |
-| `--min-pieces` | 28 | Keep only positions with at least 28 pieces (early middlegame) |
-| `--seed` | 11 | Random seed |
-
-It only looks at the first 5,000,000 records, picks `count` random
-candidates, converts each back to a FEN (castling rights are guessed: given
-when king and rook still stand on their start squares, since records do not
-store them; en passant is always `-`) and writes one EPD line each. cutechess
-then plays every opening with both colours. The output file
-`matches/openings_lichess_balanced.epd` is in `matches/`, which is not
-committed.
-
-### 10.2 `bench_nps.sh`: nodes per second
+### 8.1 `bench_nps.sh`: nodes per second
 
 ```bash
 tools/nnue/bench_nps.sh <engine.exe> <depth> psq|<absolute net path> [more nets ...]
 # example
 tools/nnue/bench_nps.sh ./cmake-build-docs/basic_search.exe 10 psq \
-    C:/Users/ismai/CLionProjects/chess-engine/nets/nn512_v1.nnue
+    C:/Users/ismai/CLionProjects/chess-engine/nets/nn_hka512_v1.nnue
 ```
 
 For every eval given (the word `psq` means the default piece-square eval,
@@ -621,21 +533,7 @@ time, best move and score of the last `info depth` line, then a total line
 with nodes, time and **nps**. Run it in Git Bash. It only measures speed and
 node counts; it plays no games.
 
-### 10.3 `perf_old/bench.py`: older speed bench
-
-```bash
-python perf_old/bench.py <engine.exe> <psq|nnue> <depth> [npos=12] [hash=16]
-```
-
-Starts the engine, sets `Hash`, and in `nnue` mode sets `EvalFile` to a
-**hard-coded absolute path** (`C:/Users/ismai/CLionProjects/chess-engine/nets/nn512_v1.nnue`,
-so it only works on the owner's PC without editing). For the first `npos`
-FENs of `tools/nnue/test_positions.txt` it sends `ucinewgame`, `position
-fen`, the engine's `eval` command (static eval), then `go depth N`, and prints
-best move, score, nodes and time per position plus total nodes, time and
-nps. It was kept from the NNUE speed work as a reference ("perf_old").
-
-### 10.4 `tools/openings/gen_openings.py`: opening book generator
+### 8.2 `tools/openings/gen_openings.py`: opening book generator
 
 ```bash
 python -I tools/openings/gen_openings.py data/openings/raw search/src/opening_book_data.inc
@@ -653,14 +551,16 @@ checked for legality later in C++. Full details:
 
 ---
 
-## 11. Python environment
+## 9. Python environment
 
 - `pyproject.toml` declares project `chess-engine` 0.1.0, Python ≥ 3.12,
   dependencies `python-chess`, `tqdm`, `numpy`, ruff line length 100, and
   pytest `testpaths = ["tests/python"]` (that folder does not exist).
 - The training scripts also need **PyTorch with CUDA**, which is **not**
-  listed in `pyproject.toml`. None of the NNUE scripts import `python-chess`
+  listed in `pyproject.toml`. The NNUE scripts do not import `python-chess`
   or `tqdm`; they use only `numpy`, `torch` and the standard library.
+  (`python-chess` is used by the macOS browser GUI `mac/app.py`, see
+  [10_testing_and_build.md](10_testing_and_build.md).)
 - The local environment lives in `.venv/` (git-ignored). The plan doc
   describes setting it up: Python 3.13, PyTorch with CUDA from pytorch.org,
   plus numpy; check `torch.cuda.is_available()`.
@@ -669,93 +569,79 @@ checked for legality later in C++. Full details:
 
 ---
 
-## 12. Reproducing everything, step by step
+## 10. Reproducing the king-bucket net, step by step
 
 All commands from the repo root in **Git Bash**. Paths in `data/` and
 `models/` are git-ignored.
 
 ```bash
-# 0. build the converter (any fresh build folder)
+# 0. build the converter and the NNUE test (any fresh build folder)
 cmake -S . -B cmake-build-train -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
-cmake --build cmake-build-train --target convert_lichess -j 8
+cmake --build cmake-build-train --target convert_lichess nnue_tests -j 8
 
-# 1a. option 1 data: about a third of all lines (default keep is 0.32)
-mkdir -p data/processed/nn512_v1
-zstd -dc data/raw/lichess_db_eval.jsonl.zst | \
-    ./cmake-build-train/convert_lichess.exe data/processed/nn512_v1/all.bin 0.32 1 \
-    2> data/processed/nn512_v1/convert.log
-
-# 1b. option 2 data: 60 % of all lines, seed 7
+# 1. data: 60 % of all lines, seed 7
 mkdir -p data/processed/hka512_v1
 zstd -dc data/raw/lichess_db_eval.jsonl.zst | \
     ./cmake-build-train/convert_lichess.exe data/processed/hka512_v1/all.bin 0.6 7 \
     2> data/processed/hka512_v1/convert.log
 
-# 2. train (needs CUDA)
-.venv/Scripts/python tools/nnue/train.py --data data/processed/nn512_v1/all.bin \
-    --out models/nn512_v1 --max-positions 50000000 --budget-min 95
+# 2. train (needs CUDA); max-positions above the file size = use every record,
+#    as the real run did
 .venv/Scripts/python tools/nnue/train_hka.py --data data/processed/hka512_v1/all.bin \
-    --out models/hka512_v1 --max-positions 150000000 --budget-min 90
-# (max-positions above the file size = use every record, as the real run did;
-#  the budget is an example, the real run took 89 minutes for 20 epochs)
+    --out models/hka512_v1 --max-positions 150000000 --epochs 20
 
-# 3. export (write to NEW names so the committed nets are not overwritten)
-.venv/Scripts/python tools/nnue/export.py --ckpt models/nn512_v1/best.pt --out nets/nn512_v2.nnue
-.venv/Scripts/python tools/nnue/export_hka.py --ckpt models/hka512_v1/best.pt --out nets/nn_hka512_v2.nnue
+# 3. export (write to a NEW name so the committed net is not overwritten)
+.venv/Scripts/python tools/nnue/export_hka.py --ckpt models/hka512_v1/best.pt \
+    --out nets/nn_hka512_v2.nnue
 
-# 4. reference positions + C++ check
-.venv/Scripts/python tools/nnue/check_quant.py --ckpt models/nn512_v1/best.pt \
-    --nnue nets/nn512_v2.nnue --data data/processed/nn512_v1/all.bin \
-    --out tools/nnue/test_positions_v2.txt
-./cmake-build-train/nnue_tests.exe nets/nn512_v2.nnue tools/nnue/test_positions_v2.txt
-
-# 5. use it
-#   setoption name EvalFile value C:/Users/ismai/CLionProjects/chess-engine/nets/nn512_v2.nnue
+# 4. use it
+#   setoption name EvalFile value C:/Users/ismai/CLionProjects/chess-engine/nets/nn_hka512_v2.nnue
 ```
 
 Notes:
-- The exact keep value of the original option 1 run is not recorded in git;
-  the log shows about 33 % of lines sampled, so it was close to the default
-  0.32. The option 2 command `0.6 7` is recorded in the plan doc and matches
-  the log.
+- The option 2 command `0.6 7` is recorded in the plan doc and matches the
+  log.
+- There is no step that checks a new net against PyTorch: the reference
+  generator is gone (section 7), and the committed
+  `test_positions_hka.txt` only matches `nn_hka512_v1.nnue`. The format,
+  incremental-update and symmetry parts of `nnue_tests` still work for any
+  net.
 - The `.venv/Scripts/python` path is the usual Windows venv layout; use
   whichever Python has CUDA PyTorch.
 - `nnue_tests` must be run from the repo root (relative paths).
 
 ---
 
-## 13. Differences between `docs/NNUE_ENGINE_PLAN.md` and the code
+## 11. Differences between `docs/NNUE_ENGINE_PLAN.md` and the code
 
 The plan was written before the work and is partly out of date. The code is
 the truth:
 
 | Plan says | Code does |
 |---|---|
-| Hidden size 256 (768 → 256×2 → 1, ~400 KB file) | Hidden size **512** (768 → 512×2 → 1, 789,540-byte file) |
+| Hidden size 256 (768 → 256×2 → 1, ~400 KB file) | Hidden size **512** (option 1: 768 → 512×2 → 1, 789,540-byte file; option 2 uses 768 × 8 king buckets) |
 | Optimiser AdamW | Plain **Adam** |
 | Mates stored as ±(32000 − \|n\|) | Mate positions are **dropped** by the converter |
 | `flags` byte with in-check / capture / promotion bits, filtered in the trainer | Those positions are **dropped** in the converter; `flags` is always 0 |
 | Converter at `tools/convert_lichess.cpp`, JSON via simdjson | `tools/nnue/convert_lichess.cpp`, hand-written scanner |
-| Trainer in `training/` (`dataset.py`, `model.py`, …) | `tools/nnue/train.py` / `train_hka.py`, single files |
-| Net embedded in the exe as an RCDATA resource | Net loaded at run time with `setoption name EvalFile value <path>`; default eval stays piece-square |
+| Trainer in `training/` (`dataset.py`, `model.py`, …) | `tools/nnue/train_hka.py`, a single file |
+| Net embedded in the exe as an RCDATA resource | Net loaded at run time with `setoption name EvalFile value <path>`; the UCI engine's default eval stays piece-square |
 | ≈ 310 M positions in the DB | 417,862,375 lines counted by the converter *(local log)* |
 | PeSTO tapered evaluation as baseline | The default eval is the simpler piece-value × square-weight eval, see [04_evaluation.md](04_evaluation.md) |
 | UCI executable `chess_uci` | The UCI engine is `basic_search` |
 
-Section 3.6 of the plan was updated later and does describe option 2 as
-implemented.
+Section 3.6 of the plan describes option 2 as implemented.
 
 ---
 
-## 14. Things to keep in mind
+## 12. Things to keep in mind
 
 - **Secrets:** no tool in `tools/` needs a token. The Lichess bot (which does
   use a token) lives outside this repo and is not part of these docs.
-- The training scripts are GPU-only and assume the whole dataset fits in GPU
-  memory (option 1 about 64 B per position, option 2 35 B per position).
-- `make_openings.py` writes into `matches/`, which is intentionally not
-  committed.
-- `perf_old/bench.py` has a hard-coded net path.
+- The training script is GPU-only and assumes the whole dataset fits in GPU
+  memory (35 B per position).
+- The reference files `test_positions*.txt` can no longer be regenerated from
+  the repo.
 - There are no automated Python tests; the only check is the C++ comparison
   against `test_positions*.txt`.
 

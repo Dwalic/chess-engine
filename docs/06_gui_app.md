@@ -6,9 +6,10 @@ the depth / nodes / eval line is produced, how the move classifier and the
 opening strip are drawn, and how the code is organised (Win32 + GDI+,
 threads, child process).
 
-Everything here was checked against the source at commit `ecffeb3`. File
-references use the form `engine_ui/chess_app.cpp` (function names are given
-so you can search for them).
+Everything here was checked against the source on branch
+`chess-engine-v2`. File references use the form `engine_ui/chess_app.cpp`
+(function names are given so you can search for them). The macOS browser
+GUI in `mac/`, which plays the same role on a Mac, is described in §13.
 
 Related chapters: [01_overview.md](01_overview.md) (architecture),
 [02_board_and_movegen.md](02_board_and_movegen.md) (`chess::Game`, legal
@@ -473,10 +474,10 @@ the live position, clears the engine notice and the search info line, then:
 
 How the NNUE net is found and loaded:
 
-* `defaultNnuePath()` looks for `nets\nn512_v1.nnue` in the exe's folder
+* `defaultNnuePath()` looks for `nets\nn_hka512_v1.nnue` in the exe's folder
   and up to four parent folders (5 levels total), so a build folder inside
   the project such as `<project>/cmake-build-xxx/` finds `<project>/nets/`.
-  If none exists it tries `CHESS_SOURCE_DIR\nets\nn512_v1.nnue` (the source
+  If none exists it tries `CHESS_SOURCE_DIR\nets\nn_hka512_v1.nnue` (the source
   folder baked in at compile time). The first existing file is turned into
   an **absolute** path with forward slashes.
 * `EngineProcess::loadEvalFile(path)` sends
@@ -494,10 +495,14 @@ How the NNUE net is found and loaded:
   fall back to the piece-square evaluation."). The opponent becomes Human,
   so the next click goes to Basic search again.
 
-> **Note:** the app's NNUE mode uses the first net `nets/nn512_v1.nnue`
-> (768→512×2→1). The king-bucket net `nets/nn_hka512_v1.nnue` is **not**
-> wired into the GUI; it can only be used through the UCI `EvalFile` option
-> (for example by cutechess or the Lichess bot). See
+> **Note:** on `chess-engine-v2` the app's NNUE mode uses the king-bucket
+> net `nets/nn_hka512_v1.nnue` (768×8 → 512×2 → 1). On `master` it used
+> the first net `nets/nn512_v1.nnue`. The plain net is **not** wired into
+> the Windows app any more; it can only be used through the UCI `EvalFile`
+> option (for example by cutechess or the Lichess bot) or with the *Eval*
+> button of the macOS browser GUI (§13). If the king-bucket net is
+> missing, the message box says "nets/nn_hka512_v1.nnue was not found next
+> to chess_engine.exe or in its parent folders." See
 > [12_known_limits.md](12_known_limits.md).
 
 ### 6.3 Which side the engine plays and when it moves
@@ -640,7 +645,7 @@ only your moves are.
   to and including this move.
 * `classifierLoop()` takes one job at a time and calls
   `search::analyzeMove(before, move, history, limits)` **in the GUI
-  process** with default `AnalyzeLimits` (depth `kClassifyDepth = 12`,
+  process** with default `AnalyzeLimits` (depth `kClassifyDepth = 6`,
   safety cap `kClassifyMaxTimeMs = 5000` ms) and `limits.stop =
   &classifyAbort_`. This is 1 or 2 fixed-depth `basic_search` searches with
   the default (piece-square) evaluation and default search settings,
@@ -790,12 +795,12 @@ because the strip uses the whole move list.
  ├── engine worker thread          classifier worker thread
  │   (one per engine move)          (long-lived, job queue)
  │   talks to the child  ──────┐    runs search::analyzeMove in-process
- │                             │    (depth 12 / 11, default psq eval)
+ │                             │    (depth 6 / 5, default psq eval)
  └─────────────────────────────┼──────────────────────────────────────
                                ▼  stdin/stdout pipes (UCI)
                       basic_search.exe (child process, no window)
                       Basic search: default psq eval
-                      NNUE: EvalFile = <abs path>/nets/nn512_v1.nnue
+                      NNUE: EvalFile = <abs path>/nets/nn_hka512_v1.nnue
 ```
 
 * Only the UI thread touches `game_` and the drawing state. Workers get
@@ -852,14 +857,16 @@ White and drag `e2` to `e4`:
    and `go movetime 1000`. Nothing about variety is sent because it is
    still 0. The status line reads `Move 1 · engine thinking...`.
 4. After about one second the engine prints its last
-   `info depth … score cp … nodes …` line and `bestmove e7e5`. The worker
+   `info depth … score cp … nodes …` line and (in a run for this document)
+   `bestmove d7d5`. The worker
    stores the move and the info (score flipped to White's view because the
    engine played Black) and posts `WM_APP + 1`.
-5. `onEngineMove` checks the generation, parses `e7e5`, checks it is legal,
+5. `onEngineMove` checks the generation, parses `d7d5`, checks it is legal,
    sets `lastSearch_` and calls `playMove(..., humanMove = false)`. The
-   Moves header now shows something like `depth 9  nodes 812,345  eval
-   +0.20`. Your e4 badge stays on the board next to the engine's e5, and
-   the strip changes to `C20 King's Pawn Game` (the book line `1. e4 e5`).
+   Moves header now shows something like `depth 12  nodes 8,508,626  eval
+   0.00` (depth and nodes depend on the PC). Your e4 badge stays on the
+   board next to the engine's d5, and the strip changes to `B01
+   Scandinavian Defense` (the book line `1. e4 d5`).
 
 ---
 
@@ -867,8 +874,9 @@ White and drag `e2` to `e4`:
 
 These are also collected in [12_known_limits.md](12_known_limits.md).
 
-* The NNUE opponent always uses `nets/nn512_v1.nnue`; there is no button or
-  file picker for the king-bucket net `nn_hka512_v1.nnue` or any other net.
+* The NNUE opponent always uses `nets/nn_hka512_v1.nnue`; there is no button
+  or file picker for the plain net `nn512_v1.nnue` or any other net (the
+  macOS browser GUI has one, see §13).
 * No game clock: the engine gets a fixed `go movetime` per move (1–30 s);
   the human has unlimited time.
 * The engine always plays the side at the top of the board; to play Black,
@@ -877,7 +885,7 @@ These are also collected in [12_known_limits.md](12_known_limits.md).
   info line), not a live evaluation of the current position, and it is
   only shown when playing against the engine.
 * The classifier always uses the default piece-square evaluation at depth
-  12/11, even when the opponent is the NNUE engine.
+  6/5, even when the opponent is the NNUE engine.
 * Turning Classify off deletes all labels, and turning it on again only
   labels new moves (old moves are not re-analysed).
 * In Human vs Human mode both sides' moves are classified.
@@ -892,3 +900,102 @@ These are also collected in [12_known_limits.md](12_known_limits.md).
   monitor with a different DPI scales it by Windows rather than re-laying
   it out.
 * The "by agreement" draw text exists in the code but cannot be reached.
+
+---
+
+## 13. The macOS browser GUI (`mac/`)
+
+The Windows app needs Win32 and GDI+, so on macOS a small local web app
+plays its role. It uses the same engine (`basic_search`, built natively
+with `mac/CMakeLists.txt`), the same nets, the same piece images
+(`engine_ui/assets/pieces/*.png`) and the engine's own move classifier and
+opening book through the `MoveClassifiers` UCI option. It is **not** a port
+of `chess_app.cpp`: the game state lives in a `python-chess` board.
+
+| File | What it does |
+|------|--------------|
+| `mac/CMakeLists.txt` | Builds `chess_engine_core`, `chess_nnue`, `chess_search` and the `basic_search` program from the repo sources (Release by default). Output: `mac/build/basic_search`. |
+| `mac/app.py` | Python `ThreadingHTTPServer` on `127.0.0.1:8777` (env `CHESS_HOST`, `CHESS_PORT`). Keeps the game in `chess.Board()`, drives `mac/build/basic_search` over UCI, serves the page, the piece PNGs and a JSON API. Opens the browser after 0.5 s unless started with `--no-browser`. Exits with `engine not built: <path>` if the engine is missing. |
+| `mac/index.html` | The page: board (drag-and-drop or click-click, legal-move dots/rings, promotion chooser), eval bar, player bars with captured pieces and material difference, status card, move list with label icons, opening strip and 9 buttons. Polls `GET /api/state` every 250 ms. |
+| `mac/launch.sh` | zsh: if nothing answers on `http://127.0.0.1:8777/api/state`, starts `./venv/bin/python app.py --no-browser` in the background (log in `/tmp/chessapp.log`), waits up to 10 s, then opens the page. The folder is hard-coded as `$HOME/Development/chess-engine/mac`. |
+| `mac/stop.sh` | zsh: `pkill`s the server and the `mac/build/basic_search` processes. |
+
+Setup (Python with `python-chess` in `mac/venv`, the path `launch.sh`
+expects):
+
+```sh
+cmake -S mac -B mac/build && cmake --build mac/build
+python3 -m venv mac/venv && mac/venv/bin/pip install chess
+mac/venv/bin/python mac/app.py
+```
+
+### 13.1 Buttons and keys (`mac/index.html`)
+
+Three rows of three buttons under the move list:
+
+| Button | What it does |
+|--------|--------------|
+| **Opponent: Human / Engine (Black) / Engine (White)** | Cycles Human → Engine (Black) → Engine (White). Choosing *Engine (White)* also flips the board so you play from the bottom. Default: Engine (Black). |
+| **Think: 1s / 2s / 5s / 10s / 30s** | `go movetime` for the engine (default 1 s). |
+| **Eval: HKA NNUE / NNUE v1 / PSQ** | Which evaluation both engine processes use: `nets/nn_hka512_v1.nnue` (default), `nets/nn512_v1.nnue`, or the piece-square eval (`EvalFile` `<empty>`). |
+| **New game** | Start position, clears labels, opening and search info. |
+| **Undo** | Takes back moves until it is a human's turn again (your move and the engine reply). |
+| **Classify: Off / On** | Labels moves through the classifier process (default Off). |
+| **Flip board** | Turns the board. |
+| **Variety: Off / 10cp / 25cp / 50cp** | Sent as `MoveVarietyCp` before every engine move. |
+| **Switch sides** | Engine White ↔ Black (and flips the board). Disabled with Opponent Human. |
+
+Keys: `f` flip, `n` new game, `Cmd+Z` / `Ctrl+Z` undo.
+
+### 13.2 HTTP endpoints (`mac/app.py`)
+
+| Method and path | Body | Effect |
+|-----------------|------|--------|
+| `GET /`, `GET /index.html` | – | The page |
+| `GET /pieces/<name>.png` | – | A piece image from `engine_ui/assets/pieces/` |
+| `GET /api/state` | – | The state as JSON: `fen`, `turn`, `moves` (SAN), `last` (UCI), `check` (square), `legal` (from-square → list of target squares + promotion letter), `result` (`score`, `why`), `labels` (ply → `cls`, `best`), `opening`, `opponent`, `think_ms`, `classify`, `variety`, `net`, `net_label`, `flipped`, `thinking`, `info` (`depth`, `nodes`, `nps`, `kind`, `value` from White's view, `pv`), `fullmove`, `captured` |
+| `POST /api/move` | `{"uci": "e2e4"}` | Plays a human move. Refused with `error` "engine is thinking", "bad move" or "illegal move" |
+| `POST /api/new` | `{}` | New game |
+| `POST /api/undo` | `{}` | Undo (see above) |
+| `POST /api/settings` | any of `opponent` (`none`/`white`/`black`), `think_ms` (clamped 100–60000), `classify`, `flipped`, `variety` (clamped 0–200; the engine itself caps it at 50), `net` (`hka`/`v1`/`psq`) | Changes settings and starts the engine if it is now its turn |
+
+Every `POST` answers with the full state plus an `error` field (null when
+there was no error). Other paths give 404.
+
+### 13.3 How it plays and classifies
+
+* **Engine process.** One `basic_search` process (`uci` → `uciok`). For
+  each engine move a worker thread sends `setoption name EvalFile value
+  <path>` + `isready` when the net changed, `setoption name MoveVarietyCp
+  value N`, `position startpos moves …` and `go movetime N`, then reads
+  until `bestmove`. Each `info … depth …` line updates `info` (score
+  flipped to White's view). New game, Undo and an Opponent change bump a
+  generation counter and send `stop`, so a stale `bestmove` is dropped. If
+  the engine dies it is restarted.
+* **Classifier process.** A second `basic_search`, started on the first
+  classified move with `setoption name MoveClassifiers value true`. Each
+  human move played with Classify on is queued; a worker sends
+  `position startpos moves …` and reads the `info string classify …`
+  line: `class` becomes the label, `bestmove` is stored, and the text after
+  ` opening ` becomes the opening name. So the opening name and the
+  *book* label both come from the engine's opening book
+  ([08_opening_book.md](08_opening_book.md)) and the label rules are those
+  of [07_move_classifier.md](07_move_classifier.md) (depth 6/5).
+* The classifier process uses the **same net as the Eval button**, unlike
+  the Windows app, whose classifier always uses psq.
+
+### 13.4 Differences from the Windows app
+
+* Always starts from the start position: no FEN box, no FEN copy/load.
+* No move navigation (browsing old positions), no board themes, no
+  animations.
+* Game end comes from `python-chess` with `claim_draw=True`, so threefold
+  repetition and the fifty-move rule end the game as soon as they can be
+  claimed.
+* The label badge is drawn only on the destination square of the last
+  move (all labels are shown in the move list). The opening name comes
+  only from the classifier output, so the strip stays empty (with a hint)
+  until a move is classified.
+* Has an eval bar and a net picker, which the Windows app does not.
+* Only human moves are classified (as in the Windows app); with Opponent
+  Human both sides are.

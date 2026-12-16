@@ -5,7 +5,8 @@ world. It covers every command the engine understands, every option it
 offers, the exact text it prints, how the time for one move is worked out,
 and how the threads work together.
 
-Everything here was checked in these files:
+Everything here describes the code on branch `chess-engine-v2` and was
+checked in these files:
 
 | File | What it contains |
 |---|---|
@@ -149,20 +150,9 @@ exactly in this order:
 id name BasicSearch
 id author chess-engine team
 option name Hash type spin default 16 min 1 max 4096
-option name KillerMoves type check default true
-option name HistoryHeuristic type check default true
 option name TranspositionTable type check default true
-option name PVS type check default true
 option name Quiescence type check default true
-option name DeltaPruning type check default true
 option name RepetitionDetection type check default true
-option name NullMove type check default true
-option name LMR type check default true
-option name LateMovePruning type check default true
-option name Futility type check default true
-option name ReverseFutility type check default true
-option name Razoring type check default false
-option name CheckExtension type check default true
 option name EvalFile type string default <empty>
 option name MoveClassifiers type check default false
 option name MoveVarietyCp type spin default 0 min 0 max 50
@@ -172,10 +162,9 @@ uciok
 
 Details:
 
-* The 14 search switches print their **current** value (`searchOptions()`),
+* The 3 search switches print their **current** value (`searchOptions()`),
   not a hard coded one. In a fresh process those are the defaults of
-  `struct SearchOptions` (all `true` except `razoring`), which is what is
-  shown above. If you change a switch and send `uci` again, the new value is
+  `struct SearchOptions` (all `true`), which is what is shown above. If you change a switch and send `uci` again, the new value is
   printed as the "default".
 * `16` is `DefaultHashMb` and `50` is `MaxMoveVarietyCp`, both from
   `basic_search.hpp`.
@@ -199,8 +188,8 @@ uses it to wait until the engine has processed everything before it.
 * `reseedVariety()`: the move variety random generator is reseeded (from
   `MoveVarietySeed`, or from the clock if the seed is 0).
 
-Killer moves and history tables are per search anyway (they live in the
-`Searcher` object which is created fresh for every `go`).
+The killer move table is per search anyway (it lives in the `Searcher`
+object which is created fresh for every `go`).
 
 ### 4.4 `setoption name <name> [value <value>]`
 
@@ -260,7 +249,7 @@ command also judges the **last move** of the list, using the classifier from
    book ([08_opening_book.md](08_opening_book.md)). If the last move is a
    book move, `AnalyzeLimits::book` is set and no search is run.
 2. Otherwise `analyzeMove(...)` runs 1 or 2 fixed depth searches (depth
-   `kClassifyDepth` = 12 for the position before the move, 11 after it,
+   `kClassifyDepth` = 6 for the position before the move, 5 after it,
    5000 ms safety cap per search, `kClassifyMaxTimeMs`). It calls
    `clearSearchState()` first, which **wipes the transposition table** of
    the engine.
@@ -484,28 +473,27 @@ All option names below are exactly as printed by `uci`. Name matching in
 
 ### 5.2 Search feature switches
 
-These exist mainly to **measure** what each search feature is worth: switch
-one off, run a fixed depth search, compare node counts and moves. With all
-of them off the search is the plain fixed-depth alpha-beta of the original
-basic search. What each feature does is explained in
-[03_search.md](03_search.md).
+On branch `chess-engine-v2` there are only three switches, all on by default.
+They exist mainly to **measure** what the core search features are worth:
+switch one off, run a fixed depth search, compare node counts and moves. With
+all of them off the search is plain fixed-depth negamax + alpha-beta. What
+each feature does is explained in [03_search.md](03_search.md).
 
-| UCI name | Field in `SearchOptions` | Default | Short meaning |
-|---|---|---|---|
-| `KillerMoves` | `killerMoves` | true | Quiet moves that caused a cutoff at the same ply are tried right after captures |
-| `HistoryHeuristic` | `historyHeuristic` | true | Other quiet moves ordered by how often they caused cutoffs |
-| `TranspositionTable` | `transpositionTable` | true | Zobrist hash table: reuse results, try the stored best move first |
-| `PVS` | `principalVariationSearch` | true | Null-window search for all but the first move, re-search if it beats alpha |
-| `Quiescence` | `quiescence` | true | Keep searching captures (and promotions, and all moves in check) past depth 0 |
-| `DeltaPruning` | `deltaPruning` | true | In quiescence, skip captures that can not raise alpha even when winning the piece, and under-promotions |
-| `RepetitionDetection` | `repetitionDetection` | true | A repeated position (since the last capture/pawn move, in game or search) scores 0 |
-| `NullMove` | `nullMove` | true | Null move pruning, R = 3 + depth/4 (+ up to 3 more when eval is far above beta) |
-| `LMR` | `lateMoveReductions` | true | Late quiet moves searched with reduced depth (log(depth)·log(move number) table) |
-| `LateMovePruning` | `lateMovePruning` | true | Depth ≤ 7, non-PV: skip quiet moves after the first 3 + depth² (halved if not improving) |
-| `Futility` | `futilityPruning` | true | Depth ≤ 6, non-PV: skip quiet moves if eval + 100 + 100·depth can not reach alpha |
-| `ReverseFutility` | `reverseFutility` | true | Depth ≤ 7, non-PV: return eval if it beats beta by 90·depth (70·depth when improving) |
-| `Razoring` | `razoring` | **false** | Depth ≤ 3, non-PV: drop into quiescence if eval + 250·depth < alpha. Off because it missed mates (WAC.001 mate in 2 at depth 7) |
-| `CheckExtension` | `checkExtension` | true | A checking move is searched one ply deeper (up to twice the root depth from the root) |
+| UCI name | Field in `SearchOptions` | Default | Short meaning | Also switches |
+|---|---|---|---|---|
+| `TranspositionTable` | `transpositionTable` | true | Zobrist hash table: reuse results, try the stored best move first | killer moves |
+| `Quiescence` | `quiescence` | true | Keep searching captures (and promotions, and all moves in check) past depth 0 | null-move pruning, late move reductions |
+| `RepetitionDetection` | `repetitionDetection` | true | A repeated position (since the last capture/pawn move, in game or search) scores 0 | – |
+
+Killer moves, null-move pruning and late move reductions (LMR) have **no
+option of their own**: killers are only used when `TranspositionTable` is on,
+and null move and LMR only when `Quiescence` is on. So turning `Quiescence`
+off also turns off null move and LMR, and turning `TranspositionTable` off
+also turns off killers. The options that `master` had for the removed
+features (`KillerMoves`, `HistoryHeuristic`, `PVS`, `DeltaPruning`,
+`NullMove`, `LMR`, `LateMovePruning`, `Futility`, `ReverseFutility`,
+`Razoring`, `CheckExtension`) no longer exist; `setoption` with one of those
+names is silently ignored like any unknown option.
 
 Type `check`, value `true`/`1`/`on` = on, anything else = off. The settings
 are **global** (one `SearchOptions` object for the whole process), so they

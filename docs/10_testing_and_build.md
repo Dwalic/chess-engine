@@ -2,10 +2,13 @@
 
 This chapter explains how the project is compiled, what every CMake target is,
 which compiler flags are used and why, and what every test suite in `tests/`
-checks. Everything here was checked against `CMakeLists.txt` and the test
-sources at commit `ecffeb3`, and the build and the full test run were repeated
-in a fresh folder (`cmake-build-docs`) while writing this chapter (results in
-[section 6](#6-real-test-run-recorded-while-writing-this-chapter)).
+checks. It describes branch `chess-engine-v2`: everything here was checked
+against `CMakeLists.txt` and the test sources of that branch, and the build
+and the full test run were repeated in a fresh folder while writing this
+chapter (results in
+[section 6](#6-real-test-run-recorded-while-writing-this-chapter)). The
+native macOS build and browser GUI in `mac/` are covered in
+[section 9](#9-macos-build-and-browser-gui-mac).
 
 Related chapters: [01_overview.md](01_overview.md) (folder layout),
 [03_search.md](03_search.md), [04_evaluation.md](04_evaluation.md),
@@ -22,16 +25,16 @@ Related chapters: [01_overview.md](01_overview.md) (folder layout),
 | C++ compiler | GCC 16.2.0 (WinLibs MinGW-w64, POSIX threads, UCRT), installed with WinGet | The project needs **C++20** (`CMAKE_CXX_STANDARD 20`, required, no GNU extensions) |
 | Build tool | `mingw32-make` (generator **"MinGW Makefiles"**) | Ninja is also installed and works with CMake, but every existing build folder uses MinGW Makefiles |
 | Resource compiler | `windres` (comes with MinGW) | Needed because the GUI embeds the piece images (`enable_language(RC)`) |
-| OS | Windows | The GUI (`chess_engine`) is a native Win32 + GDI+ program, so the whole project only builds on Windows |
+| OS | Windows | The GUI (`chess_engine`) is a native Win32 + GDI+ program, so the top-level `CMakeLists.txt` only builds on Windows. On macOS use the separate `mac/CMakeLists.txt` ([section 9](#9-macos-build-and-browser-gui-mac)) |
 
 The existing `cmake-build-*` folders (made by CLion and by earlier tasks) were
 all configured with `CMAKE_GENERATOR = MinGW Makefiles`,
 `CMAKE_BUILD_TYPE = Release` and the WinLibs `c++.exe`.
 
 There is no MSVC (`cl.exe`) on the PATH. The code uses GCC/Clang features in
-some places (for example `__attribute__((target("avx2")))` and
-`__builtin_cpu_supports("avx2")` in `nnue/src/nnue.cpp`, and `-static`
-linking for MinGW), so GCC/MinGW is the supported toolchain.
+some places (for example `__builtin_ctzll` in `nnue/src/nnue.cpp`, and
+`-static` linking for MinGW), so GCC/MinGW (or Clang on macOS) is the
+supported toolchain.
 
 ---
 
@@ -52,8 +55,8 @@ cmake --build cmake-build-docs -j 8
 ctest --test-dir cmake-build-docs --output-on-failure
 ```
 
-Measured while writing this doc: configure took about 2 s, a full build from
-an empty folder about 18 s with `-j 8`, and the whole test run about 18 s.
+Measured while writing this doc: configure plus a full build from an empty
+folder took about 18 s with `-j 8`, and the whole test run about 15 s.
 
 To build only one target:
 
@@ -88,9 +91,9 @@ profile is Debug, hence the `cmake-build-debug` folder).
 | Setting | Where | Value | Why |
 |---|---|---|---|
 | Language standard | global | C++20, required, `CMAKE_CXX_EXTENSIONS OFF` (so `-std=c++20`, not `gnu++20`) | |
-| `CHESS_RELEASE_ARCH` | cache variable (string) | default `-mavx2` | Added to **Release** builds only, with a generator expression `$<$<CONFIG:Release>:...>`. The comment says AVX2 makes NNUE search about 2.6x faster than plain SSE2, while the piece-square search is unchanged. `-march=native` was only about 10% faster than `-mavx2` on the Ryzen 7600X but would make the exe CPU specific |
+| `CHESS_RELEASE_ARCH` | cache variable (string) | default `-mavx2` | Added to **Release** builds only, with a generator expression `$<$<CONFIG:Release>:...>`. The NNUE code is plain scalar loops, so this flag is what lets the compiler auto-vectorise the accumulator and output-layer loops with AVX2. The comment says that made NNUE search about 2.6x faster than plain SSE2, while the piece-square search is unchanged. `-march=native` was only about 10% faster than `-mavx2` on the Ryzen 7600X but would make the exe CPU specific |
 | Static runtime | `if(MINGW) add_link_options(-static)` | `-static` | libstdc++, libgcc and winpthread are linked in, so the exes run without the MinGW `bin` folder on the PATH (important when the app, cutechess or the Lichess bot start `basic_search.exe`) |
-| `chess_nnue` in Debug | `target_compile_options(chess_nnue PRIVATE $<$<CONFIG:Debug>:-O2>)` | `-O2` | The NNUE kernels are about 50x slower unoptimised (Debug NNUE search crawled at about 150k nps). Only this small library is always optimised |
+| `chess_nnue` in Debug | `target_compile_options(chess_nnue PRIVATE $<$<CONFIG:Debug>:-O2>)` | `-O2` | The NNUE loops are about 50x slower unoptimised (Debug NNUE search crawled at about 150k nps). Only this small library is always optimised. The Debug build gets no `-mavx2`, so these loops are vectorised only with the baseline SSE2 |
 
 To build **without AVX2** (for a CPU that does not have it):
 
@@ -98,12 +101,12 @@ To build **without AVX2** (for a CPU that does not have it):
 cmake -S . -B cmake-build-noavx -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCHESS_RELEASE_ARCH=
 ```
 
-This is safe even for NNUE, because `nnue/src/nnue.cpp` also contains AVX2
-kernels marked with `__attribute__((target("avx2")))` that it only uses when
-`__builtin_cpu_supports("avx2")` says the CPU has AVX2 (see
-[04_evaluation.md](04_evaluation.md) for the SIMD path). So a non-AVX2
-build still uses AVX2 kernels on a CPU that has it, and a CPU without AVX2
-falls back to plain loops.
+v2 has no hand-written SIMD kernels and no run-time CPU detection: the NNUE
+code in `nnue/src/nnue.cpp` is plain scalar loops that the compiler
+auto-vectorises for whatever instruction set the build targets (see
+[04_evaluation.md](04_evaluation.md)). A build without `-mavx2` therefore
+runs on any x86-64 CPU, but its NNUE evaluation is vectorised only with
+SSE2 and is slower; the piece-square search is not affected.
 
 ### 2.3 GUI-specific settings
 
@@ -114,7 +117,7 @@ falls back to plain loops.
 | `_WIN32_WINNT=0x0601` | Target Windows 7+ APIs |
 | `UNICODE`, `_UNICODE` | Wide-character Win32 API |
 | `NOMINMAX` | Stops `windows.h` from defining `min`/`max` macros |
-| `CHESS_SOURCE_DIR="<repo path>"` | Fallback location of `nets/nn512_v1.nnue` for "Opponent: NNUE". The app first looks next to the exe and in its parent folders (see `engine_ui/engine_process.cpp`) |
+| `CHESS_SOURCE_DIR="<repo path>"` | Fallback location of the default net `nets/nn_hka512_v1.nnue` for "Opponent: NNUE". The app first looks next to the exe and in its parent folders (see `engine_ui/engine_process.cpp`) |
 
 It links against `user32 gdi32 gdiplus dwmapi shlwapi ole32` plus the project
 libraries. `engine_ui/resources.rc` embeds the 12 piece PNGs from
@@ -129,14 +132,12 @@ as the opponent.
 **No files are copied after the build.** There is no post-build step that
 copies `nets/` or the assets. The piece images are compiled into the exe; the
 NNUE net is found at run time by `defaultNnuePath()` in
-`engine_ui/engine_process.cpp`: it tries `nets
-n512_v1.nnue` in the exe
-folder and up to four parent folders (every build folder sits inside the
-repo, so `<repo>/nets/nn512_v1.nnue` is found), then
-`CHESS_SOURCE_DIR
-ets
-n512_v1.nnue` as the last fallback, and returns the
-first hit as an absolute path with forward slashes.
+`engine_ui/engine_process.cpp`: it tries `nets\nn_hka512_v1.nnue` (the
+king-bucket net; master used `nn512_v1.nnue`) in the exe folder and up to
+four parent folders (every build folder sits inside the repo, so
+`<repo>/nets/nn_hka512_v1.nnue` is found), then
+`CHESS_SOURCE_DIR\nets\nn_hka512_v1.nnue` as the last fallback, and returns
+the first hit as an absolute path with forward slashes.
 
 ---
 
@@ -313,7 +314,7 @@ rank (`R1a2`, `R3a2`), check suffix `Qd8+`, checkmate suffix `Qh4#`.
 
 ### 5.4 `chess_search` (`tests/search_tests.cpp`)
 
-The biggest suite (about 6.5 s). It is split into four parts:
+The biggest suite (about 5 s). It is split into four parts:
 
 **a) Evaluation basics (in `main`)**
 - `search::evaluate(start) == 0`;
@@ -367,34 +368,40 @@ The biggest suite (about 6.5 s). It is split into four parts:
   position 6 depth 3 (89,890), and an "ep pin" position
   `8/8/8/K2pP2r/8/8/8/7k w - d6` depth 3 (528) where en passant would expose
   the king along the rank.
-- **All features off = the original search:** with every search feature
-  switched off (killers, history, TT, PVS, quiescence, delta pruning,
-  repetition, null move, LMR, LMP, futility, reverse futility, razoring, check
-  extension) the start position at depth 3 must be exactly `d2d4`, score +71,
-  2,043 nodes, and Kiwipete at depth 4 exactly `e2a6`, −5, 6,636 nodes.
-- **Ordering, TT and PVS keep the score:** with only the "pure speed-up"
-  features on, the depth 5 score must be equal to the plain search and the
-  node count lower, on three positions.
-- **Selective search prunes:** with null move, LMR, LMP, futility, reverse
-  futility, razoring and check extension on (the defaults), depth 6 searches
-  fewer nodes and still returns a legal move.
-- WAC.001 (`2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w`) at depth 6
-  must be `g3g6` with mate in 2: the pruning must not hide it.
+- **All features off = the original search:** with the three search
+  switches off (`transpositionTable`, `quiescence`, `repetitionDetection`;
+  in v2 these are the only `SearchOptions` fields) the start position at
+  depth 3 must be exactly `d2d4`, score +71, 2,043 nodes, and Kiwipete at
+  depth 4 exactly `e2a6`, −5, 6,636 nodes. With quiescence off, null-move
+  pruning and LMR are off too (they are gated on `quiescence`), and with the
+  TT off the killer moves are off (gated on `transpositionTable`), so this
+  really is the plain alpha-beta search.
+- **TT and ordering keep the score:** defaults with only `quiescence` and
+  `repetitionDetection` switched off (so the TT, hash move and killers are
+  on, but null move and LMR are off by the gating) must give the same depth 5
+  score as the plain search with fewer nodes, on three positions (start,
+  Kiwipete, the perft endgame).
+- WAC.001 (`2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w`) with the
+  default options at depth 4 must be `g3g6` with mate in 2.
 - Mate scores survive the TT and quiescence (same mate score with everything
   on as with everything off, two positions at depth 4).
 - Repetition: knights out and back gives `isRepetition()` and the start key;
   the same works through game history keys added with `addHistory`.
-- UCI option parsing: `Quiescence`, `PVS`, `Hash`, `NullMove`, `LMR`,
-  `Razoring` switch the right flags; `uci` lists
-  `option name NullMove type check default false` and
+- UCI option parsing: `setoption` for `Quiescence` (false),
+  `RepetitionDetection` (false) and `Hash` (4) switch the right flags and
+  leave `transpositionTable` on; `uci` lists
+  `option name Quiescence type check default false` and
   `option name Hash type spin default 16 min 1 max 4096`.
 
-  > Note: the expected line says `NullMove ... default false` only because the
-  > test itself switched NullMove off just before calling `uci` (the `uci`
-  > output lists the *current* value as the default). The real start-up
-  > default is `true` (`bool nullMove{true};` in
+  > Note: the expected line says `Quiescence ... default false` only because
+  > the test itself switched Quiescence off just before calling `uci` (the
+  > `uci` output lists the *current* value as the default). The real start-up
+  > default is `true` (`bool quiescence{true};` in
   > `search/include/search/basic_search.hpp`). See
   > [05_uci_and_options.md](05_uci_and_options.md) for all defaults.
+
+  There is no longer a test that compares node counts with the selective
+  search (null move, LMR) on and off.
 
   At the end it restores the default options and `DefaultHashMb`.
 
@@ -480,9 +487,9 @@ See [07_move_classifier.md](07_move_classifier.md) for the rules themselves.
   Scholar's mate `h5f7` = best; missing that mate (`a2a3`) = blunder; the
   queen deflection `d5d8` = brilliant; missing it = blunder; `e2e4` from the
   start position at the real classify depth (`kClassifyDepth`) must be best,
-  excellent or good with 1 or 2 searches (the run shows `good`); `g1h3`
-  analysed twice at depth 10 must give the same label and scores both times
-  (determinism, the run shows `inaccuracy`); a raised stop flag gives `!ok`;
+  excellent or good with 1 or 2 searches (the v2 run shows `best`); `g1h3`
+  analysed twice at depth 5 must give the same label, scores and node count
+  both times (determinism, the run shows `inaccuracy`); a raised stop flag gives `!ok`;
   an illegal move is rejected.
 - **UCI:** `MoveClassifiers` default off prints nothing; when on, a
   `position` command prints an `info string classify move ...` line; switching
@@ -560,33 +567,32 @@ See [09_move_variety.md](09_move_variety.md).
 
 ## 6. Real test run (recorded while writing this chapter)
 
-Fresh folder `cmake-build-docs`, MinGW Makefiles, Release (`-mavx2`), GCC
-16.2.0, commit `ecffeb3`:
+Fresh build folder, MinGW Makefiles, Release (`-mavx2`), GCC 16.2.0, branch
+`chess-engine-v2`:
 
 ```text
- 1/11 Test  #1: chess_perft ......................   Passed    0.12 sec
- 2/11 Test  #2: chess_game .......................   Passed    0.11 sec
- 3/11 Test  #3: chess_notation ...................   Passed    0.10 sec
- 4/11 Test  #4: chess_search .....................   Passed    6.56 sec
- 5/11 Test  #5: chess_engine_play ................   Passed    3.17 sec
- 6/11 Test  #6: chess_navigation .................   Passed    0.09 sec
- 7/11 Test  #7: chess_move_classifier ............   Passed    0.33 sec
- 8/11 Test  #8: chess_nnue .......................   Passed    2.98 sec
- 9/11 Test  #9: chess_nnue_hka ...................   Passed    3.00 sec
-10/11 Test #10: chess_opening_book ...............   Passed    0.41 sec
-11/11 Test #11: chess_move_variety ...............   Passed    1.04 sec
+ 1/11 Test  #1: chess_perft ......................   Passed    0.02 sec
+ 2/11 Test  #2: chess_game .......................   Passed    0.01 sec
+ 3/11 Test  #3: chess_notation ...................   Passed    0.01 sec
+ 4/11 Test  #4: chess_search .....................   Passed    5.13 sec
+ 5/11 Test  #5: chess_engine_play ................   Passed    2.79 sec
+ 6/11 Test  #6: chess_navigation .................   Passed    0.01 sec
+ 7/11 Test  #7: chess_move_classifier ............   Passed    0.13 sec
+ 8/11 Test  #8: chess_nnue .......................   Passed    2.39 sec
+ 9/11 Test  #9: chess_nnue_hka ...................   Passed    2.40 sec
+10/11 Test #10: chess_opening_book ...............   Passed    0.06 sec
+11/11 Test #11: chess_move_variety ...............   Passed    1.16 sec
 
 100% tests passed out of 11
 
-Total Test time (real) =  17.93 sec
+Total Test time (real) =  14.12 sec
 ```
 
 Some interesting lines from the verbose output (`-V`):
 
 ```text
-search:   features off/on depth 5: 83 in 169132 nodes vs 83 in 25362 nodes (start position)
-search:   selective off/on depth 6: 88967 vs 4514 nodes, d2d4 vs d2d4 (start position)
-search:   selective off/on depth 6: 295610 vs 68811 nodes, e2a6 vs e2a6 (Kiwipete)
+search:   features off/on depth 5: 83 in 169132 nodes vs 83 in 41628 nodes (start position)
+search:   features off/on depth 5: 313 in 83032 nodes vs 313 in 66762 nodes (Kiwipete)
 nnue:     incremental = full (random net): 400 random games, 42691 moves, 36057 exact comparisons
 nnue:     pytorch comparison: 1006 positions, |C++ - PyTorch| mean 0.51 cp, max 1.01 cp,
           within 5 cp 1006/1006, equal to Python integer emulation 1006/1006
@@ -594,12 +600,14 @@ nnue_hka: pytorch comparison: 1012 positions, |C++ - PyTorch| mean 0.50 cp, max 
           within 5 cp 1012/1012, equal to Python integer emulation 1012/1012
 play:     bad path: info string error: cannot load EvalFile C:/does/not/exist.nnue
           (cannot open C:/does/not/exist.nnue), using the piece-square evaluation
-book:     book: 3865 lines, 7982 positions, 0 bad lines, built in 46 ms
-classify: rnbqkbnr/.../RNBQKBNR w KQkq - 0 1  move e2e4 class good ... bestmove d2d4 best cp 33 played cp -8
+book:     book: 3865 lines, 7982 positions, 0 bad lines, built in 40 ms
+classify: rnbqkbnr/.../RNBQKBNR w KQkq - 0 1  move e2e4 class best ... bestmove e2e4 best cp 36 played cp 36
 ```
 
-The last line is the "1.e4 is judged worse than 1.d4" caveat discussed in
-[12_known_limits.md](12_known_limits.md).
+The "features on" node counts are with the TT, hash move and killers on but
+null move and LMR off (see 5.4). On master the classify line for 1.e4 showed
+`good` (the engine preferred 1.d4); with the v2 search at the classify depth
+the engine itself picks `e2e4`, so it is `best`.
 
 ---
 
@@ -607,7 +615,8 @@ The last line is the "1.e4 is judged worse than 1.d4" caveat discussed in
 
 The Python scripts in `tools/` are not built or tested by CMake. The only
 Python-to-C++ check is the `chess_nnue` / `chess_nnue_hka` comparison against
-the reference files that `check_quant.py` / `check_quant_hka.py` wrote.
+the committed reference files `tools/nnue/test_positions*.txt` (the scripts
+that generated them were removed in v2).
 `pyproject.toml` sets `testpaths = ["tests/python"]` for pytest, but that
 folder does not exist, so there are no Python tests. See
 [11_tools_and_nnue_training.md](11_tools_and_nnue_training.md).
@@ -621,5 +630,84 @@ folder does not exist, so there are no Python tests. See
 | `chess_engine.exe` or `basic_search.exe` cannot be overwritten during the build | The exe is running (for example a GUI window or the Lichess bot). Do not close it; build into a different folder instead |
 | `chess_nnue` fails with "not available" lines but passes | The PyTorch comparison is skipped when `nets/*.nnue` or `tools/nnue/test_positions*.txt` is missing; running `nnue_tests` from the build folder instead of the repo root makes the relative paths miss |
 | Very slow search in CLion | CLion's default profile is Debug. Use a Release profile (only `chess_nnue` is forced to `-O2` in Debug) |
-| "Illegal instruction" on an old CPU | Rebuild with `-DCHESS_RELEASE_ARCH=` (no AVX2) |
+| "Illegal instruction" on an old CPU | Rebuild with `-DCHESS_RELEASE_ARCH=` (no AVX2; NNUE is then slower) |
 | Piping the Lichess DB is very slow | Run the `zstd -dc ... | convert_lichess` pipe in Git Bash or cmd, not Windows PowerShell 5.1 |
+| macOS: `engine not built: .../mac/build/basic_search` | `app.py` needs the native engine in `mac/build/`; build it first (section 9) |
+| macOS: `ModuleNotFoundError: No module named 'chess'` | The venv in `mac/venv` is missing `python-chess`: `mac/venv/bin/pip install python-chess` |
+
+---
+
+## 9. macOS build and browser GUI (`mac/`)
+
+The Windows GUI is Win32 + GDI+, and the top-level `CMakeLists.txt` assumes
+MinGW, so v2 adds a separate folder `mac/` for macOS (Apple Silicon):
+
+| File | What it is |
+|---|---|
+| `mac/CMakeLists.txt` | Builds only the engine: the libraries `chess_engine_core`, `chess_nnue`, `chess_search` and the UCI exe `basic_search`, from the sources one folder up. C++20, Release by default, `CHESS_SOURCE_DIR` set on `chess_search`. No GUI, no tests, no `convert_lichess`, no `-mavx2` |
+| `mac/app.py` | Local web app (Python `http.server`, `ThreadingHTTPServer`) on `127.0.0.1:8777`. Uses `python-chess` for the board and rules and drives `mac/build/basic_search` over UCI |
+| `mac/index.html` | The browser page: board with drag and drop and promotion picker, eval bar, move list with classifier labels, opening name, engine info |
+| `mac/launch.sh` | zsh: starts `app.py --no-browser` in the background if nothing answers on port 8777 (log in `/tmp/chessapp.log`), waits up to 10 s, then `open`s the page |
+| `mac/stop.sh` | zsh: kills `app.py` and any `mac/build/basic_search` processes |
+| `mac/.gitignore` | Ignores `build/`, `venv/`, `__pycache__/` |
+
+### 9.1 Build
+
+From the repo root, with CMake and Apple Clang (Xcode command line tools):
+
+```bash
+cmake -S mac -B mac/build -DCMAKE_CXX_FLAGS='-O3 -mcpu=apple-m1'
+cmake --build mac/build
+```
+
+`-O3` makes Clang auto-vectorise the plain NNUE loops (NEON is always
+available on arm64) and `-mcpu=apple-m1` tunes for Apple Silicon. The
+result is `mac/build/basic_search`, a normal UCI engine (same options as on
+Windows, see [05_uci_and_options.md](05_uci_and_options.md)). To run the
+test suites on a Mac you would have to add them to `mac/CMakeLists.txt`; they
+are only registered in the top-level build.
+
+### 9.2 Python environment
+
+`app.py` expects a virtual environment in `mac/venv` with `python-chess`:
+
+```bash
+python3 -m venv mac/venv
+mac/venv/bin/pip install python-chess
+```
+
+### 9.3 Running
+
+```bash
+mac/venv/bin/python mac/app.py            # opens http://127.0.0.1:8777/ in the browser
+mac/venv/bin/python mac/app.py --no-browser
+```
+
+`app.py` exits with `engine not built` if `mac/build/basic_search` is
+missing. The port can be changed with the `CHESS_PORT` environment variable
+and the bind address with `CHESS_HOST` (default `127.0.0.1`; only change it
+if you want the page reachable from other machines, since the API has no
+authentication).
+
+`launch.sh` and `stop.sh` hard-code the checkout location
+`$HOME/Development/chess-engine/mac` (and `stop.sh` matches processes by
+that path), so edit `DIR` in `launch.sh` if the repo lives elsewhere.
+
+What the app does:
+
+- The engine processes are started with the **repo root** as working
+  directory. One process plays; a second one, started on first use, has
+  `MoveClassifiers` on and labels each human move in the background, so
+  classification never blocks play.
+- Buttons: Opponent (Human / Engine Black / Engine White), Think time (1, 2,
+  5, 10, 30 s, sent as `go movetime`), Eval (`HKA NNUE` =
+  `nets/nn_hka512_v1.nnue`, the default; `NNUE v1` = `nets/nn512_v1.nnue`;
+  `PSQ` = piece-square, sent as `EvalFile <empty>`), New game, Undo (takes
+  back to the last position where the human is to move), Classify on/off,
+  Flip board, Variety (Off / 10 / 25 / 50 cp via `MoveVarietyCp`), Switch
+  sides. Keys: `f` flip, `n` new game, Cmd/Ctrl+Z undo.
+- The page polls `GET /api/state` every 250 ms; actions are `POST /api/move`,
+  `/api/new`, `/api/undo` and `/api/settings` with JSON bodies. Piece images
+  are served from `engine_ui/assets/pieces/`.
+- Game state lives in the Python process (not in the browser), so reloading
+  the page keeps the game; restarting `app.py` starts a new game.

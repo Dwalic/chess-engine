@@ -45,29 +45,24 @@ the chapter that explains it in full.
 |---|---|
 | **Node** | One position visited by the search. **nps** = nodes per second. |
 | **Depth** | How many plies the main search looks ahead before quiescence takes over. |
-| **Seldepth** | The deepest ply reached including extensions and quiescence. |
+| **Seldepth** | The deepest ply reached including quiescence. Not printed by this engine. |
 | **Minimax / Negamax** | Pick the move that is best assuming the opponent also plays best. Negamax writes this with one function: the score for one side is minus the score for the other. |
 | **Alpha-beta** | Minimax that skips ("prunes") branches that cannot change the result. *Alpha* is the best score the side to move is already sure of, *beta* is the most the opponent will allow. A **beta cutoff** (fail high) happens when a move scores ≥ beta. |
 | **Fail high / fail low** | Score ≥ beta (too good, opponent avoids this line) / score ≤ alpha (not good enough). |
-| **Null window** | A window `(alpha, alpha + 1)`: the search only answers "is the score above alpha or not?". Cheap. Used by PVS, null move pruning and the move variety root pass. |
+| **Null window** | A window `(alpha, alpha + 1)`: the search only answers "is the score above alpha or not?". Cheap. Used here by null-move pruning, the first (reduced) LMR search and the move variety root pass. |
 | **PV (principal variation)** | The line of best moves the search expects for both sides. Printed after `pv` in UCI `info` lines. |
-| **PVS (principal variation search)** | Search the first move with the full window, all others with a null window; re-search only if one turns out better. UCI option `PVS`. |
+| **PVS (principal variation search)** | Search the first move with the full window, all others with a null window; re-search only if one turns out better. **Not in v2**: it was removed (the old `PVS` option is gone); every move is searched with the normal alpha-beta window, the root included. |
 | **Iterative deepening** | Search depth 1, then 2, then 3, …, until time runs out. Earlier iterations fill the TT and improve move ordering, and there is always a finished best move to play. |
 | **TT (transposition table)** | A hash table (indexed by Zobrist key) that stores results of positions already searched (score, depth, bound type, best move). The same position reached by a different move order is then not searched again. Size set with the `Hash` option in MB (default 16). See [03_search.md](03_search.md). |
 | **Bound type (exact / lower / upper)** | What a TT score means: the exact value, at least this value (from a beta cutoff), or at most this value (all moves failed low). |
-| **Quiescence search (qsearch)** | At depth 0, keep searching captures (only) until the position is quiet, so the evaluation is not taken in the middle of an exchange. UCI option `Quiescence`. |
+| **Quiescence search (qsearch)** | At depth 0, keep searching captures and promotions (all moves when in check) until the position is quiet, so the evaluation is not taken in the middle of an exchange. UCI option `Quiescence`, which also switches null-move pruning and LMR on or off. |
 | **Stand pat** | In quiescence, the side to move may "stand" on the static evaluation instead of capturing. |
-| **Delta pruning** | In quiescence, skip captures that cannot raise the score to alpha even if the captured piece is won for free plus a margin. UCI option `DeltaPruning`. |
-| **Move ordering** | Searching likely-best moves first so alpha-beta cuts off sooner: TT move first, then captures, killer moves, then quiet moves by history score. |
-| **Killer move** | A quiet move that caused a beta cutoff at the same ply in a sibling node; tried early. UCI option `KillerMoves`. |
-| **History heuristic** | A table of scores indexed by (side, from, to) for quiet moves that caused cutoffs, used to order quiet moves. UCI option `HistoryHeuristic`. |
-| **Null move pruning** | "Pass" (let the opponent move twice); if a reduced search still fails high, this node is almost surely a cutoff. UCI option `NullMove`. |
-| **LMR (late move reductions)** | Search moves that come late in the ordered list at reduced depth; re-search at full depth only if they look good. UCI option `LMR`. |
-| **LMP (late move pruning)** | Skip late quiet moves completely at low depth. UCI option `LateMovePruning`. |
-| **Futility pruning** | At low depth, skip quiet moves when the static eval plus a margin is still below alpha. UCI option `Futility`. |
-| **Reverse futility pruning (static null move)** | At low depth, return early when the static eval minus a margin is still above beta. UCI option `ReverseFutility`. |
-| **Razoring** | At very low depth, drop into quiescence when the eval is far below alpha. UCI option `Razoring`, **off by default** in this engine (it missed mates because quiescence does not search checks). |
-| **Check extension** | Search a move that gives check one ply deeper. UCI option `CheckExtension`. |
+| **Move ordering** | Searching likely-best moves first so alpha-beta cuts off sooner. Here, in stages: the TT (hash) move, then noisy moves (captures, en passant, promotions) by MVV-LVA, then the killer moves, then the other quiet moves. At the root, iterative deepening puts the previous iteration's best move first. |
+| **MVV-LVA** | "Most valuable victim, least valuable attacker": captures of big pieces first, and among those, captures with the cheapest piece first. |
+| **Killer move** | A quiet move that caused a beta cutoff at the same ply in a sibling node. This engine keeps **2 per ply** (the newest first) and tries them right after the captures. Only active when `TranspositionTable` is on; no option of its own. Reset for every new search. |
+| **Null-move pruning (NMP)** | "Pass" (let the opponent move twice) and search with a null window around beta at reduced depth; if that still fails high, the node is almost surely a cutoff and returns early. Here: reduction R = 2 + depth/4, only at depth ≥ 3, not in check, not twice in a row, beta not a mate score, the side to move has a non-pawn piece (zugzwang guard) and static eval ≥ beta. A mate score found after the pass returns beta instead. Only active when `Quiescence` is on; no option of its own. |
+| **LMR (late move reductions)** | Search moves that come late in the ordered list at reduced depth; re-search at full depth only if they look good. Here the simple form: a quiet move searched after ≥ 4 legal moves were already tried, at depth ≥ 3, with neither side in check, first gets a null-window search at depth − 2; only if it scores above alpha is it re-searched at depth − 1 with the full window. Only active when `Quiescence` is on; no option of its own. |
+| **Not in v2: history heuristic, delta pruning, futility / reverse futility pruning, late move pruning, razoring, check extension** | Standard tricks the `master` branch had (each with its own UCI option). `chess-engine-v2` removed them to keep the search easy to explain; the only search switches left are `TranspositionTable`, `Quiescence` and `RepetitionDetection`. See [03_search.md](03_search.md). |
 | **Mate score** | A score that means "forced mate". Here `MateScore = 100000`; a mate found *n* plies from the root scores `100000 − n`, and anything with absolute value above `MateThreshold = 99000` is a mate score. UCI prints these as `score mate N` (moves, not plies). |
 | **Draw score** | 0. |
 | **Soft / hard time limit** | Soft: do not start a new iteration after this. Hard: abort the running iteration. Computed by `computeTimeBudget()` in `search/src/uci.cpp`. See [05_uci_and_options.md](05_uci_and_options.md). |
@@ -85,16 +80,15 @@ the chapter that explains it in full.
 | **Feature / input** | One input neuron of the net. Here, "a piece of colour c and type t on square s" (768 of them, or 768 × 8 with king buckets). |
 | **Perspective** | The net is evaluated from both White's and Black's point of view; Black's view uses vertically flipped squares. |
 | **Accumulator** | The 512 hidden-layer sums for one perspective: bias plus the weight rows of all active features. Updated incrementally (add rows for pieces that arrive, subtract for pieces that leave) instead of recomputed. |
-| **King bucket** | The king-bucket net (`nn_hka512_v1`) has 8 different first-layer weight sets; which one is used depends on where the perspective's own king stands. When the king moves to another bucket the accumulator is rebuilt. |
+| **King bucket** | The king-bucket net (`nn_hka512_v1`) has 8 different first-layer weight sets; which one is used depends on where the perspective's own king stands. When the king moves to another bucket (or across the d/e mirror line) that perspective's accumulator is rebuilt from scratch: bias plus one row per piece. |
 | **Mirroring (horizontal)** | In the king-bucket net, if the own king is on files e–h the board is flipped left–right, so only 32 king squares need buckets. |
 | **HalfKA / HalfKA-lite** | Feature sets that combine "own king square" with each piece. "Lite" here means 8 coarse buckets instead of all 64 king squares. |
-| **Finny table** | A cache of accumulators per (perspective, king bucket) so a king-bucket change only needs the difference to the cached board, not a full rebuild. |
 | **SCReLU** | Squared Clipped ReLU activation: `clamp(x, 0, 1)²` (in integers: `clamp(acc, 0, QA)²`). |
 | **Quantisation** | Storing the trained float weights as integers so inference is fast. |
 | **QA** | The scale of the first layer: weights and biases are multiplied by `QA = 255`. |
 | **QB** | The scale of the output weights: multiplied by `QB = 64`. The output bias is scaled by `QA × QB`. |
 | **Scale (400)** | The net predicts a score that is multiplied by 400 to get centipawns. |
-| **SIMD / AVX2** | CPU instructions that process many numbers at once (AVX2: 256-bit registers = 16 × int16). The NNUE kernels use them; Release builds add `-mavx2`. |
+| **SIMD / AVX2** | CPU instructions that process many numbers at once (AVX2: 256-bit registers = 16 × int16). v2 has no hand-written SIMD kernels: the NNUE code is plain scalar loops that the compiler auto-vectorises at `-O3`; Windows Release builds add `-mavx2` so it can use AVX2. |
 | **`.nnue` file** | The net file format of this project: little-endian header with magic `0x45554E4E` ("NNUE"), version 1, feature set 1 or 2, sizes, weights, and an FNV-1a 32-bit checksum. See [04_evaluation.md](04_evaluation.md). |
 | **FNV-1a** | A simple, fast hash used here as the `.nnue` file checksum. |
 | **WDL** | Win/Draw/Loss: game result used (optionally mixed with the eval) as a training target. |
@@ -118,4 +112,5 @@ the chapter that explains it in full.
 | **CMake / CTest** | The build system generator and its test runner. See [10_testing_and_build.md](10_testing_and_build.md). |
 | **MinGW-w64** | The GCC compiler for Windows used to build this project. |
 | **GDI+ / Win32** | The Windows drawing library and the native Windows API the app is written with. |
-| **Child process / pipe** | The app starts `basic_search.exe` as a separate program and talks to it by writing to its standard input and reading its standard output. |
+| **Child process / pipe** | The app starts `basic_search.exe` as a separate program and talks to it by writing to its standard input and reading its standard output. The macOS browser GUI (`mac/app.py`) does the same with `mac/build/basic_search`. |
+| **python-chess** | The Python chess library (`pip install chess`). Used by `mac/app.py` for the board, legal moves, SAN and game end (listed in `pyproject.toml`, but no script in `tools/` imports it). |

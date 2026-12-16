@@ -604,7 +604,7 @@ Castling rights are a 4-bit mask: `CastleWK = 1`, `CastleWQ = 2`,
 | `uint64_t key_` | Zobrist key of the current position. |
 | `uint64_t keyHistory_[2048]`, `int historyCount_` | Keys of earlier positions: game history (`MaxGameHistory = 1024`) then the search path (`MaxSearchPly = 1024`). |
 | `chess::Position mirror_` | A `chess::Position` copy kept in sync — **pieces and side to move only**; clocks, castling and en passant are not updated in the mirror. |
-| NNUE stack: `net_`, `nnueStack_`, `finny_`, `nnuePly_` | See 8.10. |
+| NNUE stack: `net_`, `nnueStack_`, `nnuePly_` | See 8.10. |
 
 ### 8.3 Precomputed tables (`board_detail::Tables`, built at compile time by `makeTables()`)
 
@@ -736,8 +736,9 @@ void generateQuiet(MoveList&, bool inCheck) const;   // key 0: quiet moves and c
 | Promotion with capture | `10 * OrderValue[victim] - 1 + OrderValue[promotion piece]` |
 
 Examples: pawn takes queen = 8999, queen takes pawn = 995, knight takes rook
-= 4998. How the search uses these keys (hash move, killers, history) is in
-[03_search.md](03_search.md).
+= 4998. The search tries the hash move first, then the noisy moves sorted by
+these keys (MVV-LVA), then up to two killer moves, then the remaining quiet
+moves in generation order; details in [03_search.md](03_search.md).
 
 ### 8.8 Legality and attack tests
 
@@ -779,7 +780,9 @@ checkmate / stalemate detection at leaf nodes.
 `bool isPseudoLegal(const Move&, bool inCheck) const` regenerates the moves
 of the piece on `move.from` and checks the move is among them. It is used to
 validate a hash-table move or killer move before playing it (they come from
-other positions and may be invalid here).
+other positions and may be invalid here). Killer moves (two per ply, quiet
+moves that caused a cutoff) are only used when the `TranspositionTable`
+option is on.
 
 `bool isQuiet(const Move&) const` — a `Normal` or `Castling` move to an empty
 square (no capture, no promotion).
@@ -828,14 +831,17 @@ castling / en passant / halfmove from `Undo`, and restores the key from
 removes the en passant square, toggles `blackToMove`, sets the halfmove
 clock to 0 (so repetition detection does not look back across the null
 move) and switches the side. `unmakeNull()` reverses it. The NNUE stack is
-not touched because no piece moves.
+not touched because no piece moves. The search uses it for null-move pruning
+(reduction `R = 2 + depth / 4`, only at depth ≥ 3, not in check, not twice in
+a row, with non-pawn material and a static eval ≥ beta; active only when the
+`Quiescence` option is on) — see [03_search.md](03_search.md).
 
 ### 8.10 NNUE accumulator stack (only when a net is loaded)
 
 `enableNnue(const nnue::Network*)` (called by the search with
 `nnue::activeNetwork()`; with `nullptr` nothing happens) allocates a stack of
-`NnueCapacity = MaxSearchPly + 1 = 1025` entries and a "finny table" cache,
-and fully refreshes both perspectives of the root.
+`NnueCapacity = MaxSearchPly + 1 = 1025` entries (only the first time) and
+fully refreshes both perspectives of the root.
 
 Each `NnueEntry` holds the accumulator (both perspectives), up to two added
 and two removed features (`packFeature(code, square) = code << 8 | square`),
@@ -844,7 +850,9 @@ the king key per perspective and a `computed` flag per perspective.
 * `make()` only **records** the changed features (a normal move: 1 added,
   1 or 2 removed; castling: 2 added, 2 removed). If a king move changes that
   side's king bucket / mirror ("king key"), that perspective is rebuilt
-  immediately from the finny table.
+  immediately with a full refresh (`nnue::refreshPerspective`: `ftBias` plus
+  one weight row per piece, read from the piece bitboards). The opponent's
+  perspective is still updated lazily.
 * `nnueAccumulator()` brings the current ply up to date **lazily**: it walks
   back to the last computed ply and applies each recorded move as one fused
   "parent + added − removed" pass.
@@ -988,6 +996,7 @@ How to build and run them is in [10_testing_and_build.md](10_testing_and_build.m
 | User | Board used |
 |---|---|
 | GUI app (`engine_ui/`) — real game, move list, undo, result | `chess::Game` |
+| macOS browser GUI (`mac/app.py`) | none of the C++ boards: the game is kept in Python with `python-chess` (`chess.Board`); the engine only sees UCI `position startpos moves ...` |
 | UCI `position` command (`search/src/uci.cpp`) | `chess::Position` + `parseUciMove`, plus a history vector of positions since the last capture / pawn move |
 | Search (`search/src/basic_search.cpp`) | `search::SearchBoard` built from the root `Position`; history keys added with `addHistory` |
 | UCI `eval` command | psq part from `evaluate(position_)` on the `chess::Position`; the extra NNUE line (only when a net is loaded) from a `SearchBoard` with `enableNnue` |
